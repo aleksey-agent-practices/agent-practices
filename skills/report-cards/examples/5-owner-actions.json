@@ -1,0 +1,8 @@
+{"v":1,"title":"Owner steps · example data","source":"build server",
+"blocks":[
+{"type":"verdict","status":"wait","label":"WAITING","text":"PR 266 needs review. Choose a branch rule on the Needs me page."},
+{"type":"owner_action","title":"Review PR 266","text":"Check the changed files before deciding.","machine":"Any browser","link":{"label":"Open review","repo":"example-org/example-app","pr":266}},
+{"type":"decision","n":1,"question":"Which rule should protect the release branch?","options":[{"key":"A","text":"Require passing checks","rec":true},{"key":"B","text":"Require one review only"}]},
+{"type":"text","text":"The checks finished this morning."},
+{"type":"evidence","items":[{"claim":"The branch currently has no protection","verified":true,"source":"Repository settings"}]}
+]}

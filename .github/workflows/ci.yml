@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  privacy-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Privacy gate (files and commit messages)
+        env:
+          PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Without the PRIVACY_DENYLIST secret (not set yet, or a fork PR) the built-in rules still run and the
+          # job prints a visible warning that the deny list was skipped; it does not fail for that alone.
+          range=""
+          if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA" 2>/dev/null; then range="--commits $BASE_SHA..HEAD"; fi
+          # shellcheck disable=SC2086
+          python3 -I scripts/privacy-gate.py --allow-missing-denylist $range
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Shellcheck
+        run: shellcheck install.sh
+      - name: Report-card examples
+        run: for f in skills/report-cards/examples/*.json; do node skills/report-cards/card.mjs check "$f"; done

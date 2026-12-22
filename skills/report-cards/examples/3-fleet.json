@@ -1,0 +1,16 @@
+{"v":1,"title":"Fleet · example data","generated":"2026-12-19 07:00","source":"fleet-digest",
+"blocks":[
+{"type":"verdict","status":"block","label":"1 BLOCKED","text":"Mac is asleep; one simulator task is queued for it.","counts":[{"label":"machines up","n":1,"status":"ok"},{"label":"threads running","n":3,"status":"ok"},{"label":"blocked","n":1,"status":"block"}]},
+{"type":"checklist","title":"Needs me","items":[]},
+{"type":"table","title":"Machines","columns":["Machine","State","Running","Waiting","Blocked"],"rows":[
+ ["build server",{"text":"up","status":"ok"},"3","1","0"],
+ ["Mac",{"text":"asleep","status":"block"},"0","0","1"],
+ ["second server",{"text":"not enrolled","status":"info"},"–","–","–"]]},
+{"type":"gauges","title":"Provider limits","items":[
+ {"label":"codex","pct":34,"window":"weekly","resets":"Tue"},
+ {"label":"claude-personal (Claude)","pct":71,"window":"5 h","resets":"09:40"},
+ {"label":"claude-work (Claude)","unknown":"no usage collector yet"},
+ {"label":"pi","unknown":"uses the underlying model account"}]},
+{"type":"section","title":"Automations (4)","collapsed":true,"blocks":[
+ {"type":"pills","items":[{"label":"fleet-digest 07:00 ok","status":"ok"},{"label":"entropy scan ok","status":"ok"},{"label":"eval replay late","status":"wait"},{"label":"store sync failed","status":"block"}]}]}
+]}

@@ -1,0 +1,229 @@
+{
+  "$id": "report-cards/v1",
+  "title": "Report card spec v1",
+  "description": "Agents write data only. Component names are fixed; no HTML, no scripts, no styles. Status colours: ok=green, wait=amber, block=red, info=grey.",
+  "type": "object",
+  "required": ["v", "blocks"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "title": { "type": "string", "maxLength": 80 },
+    "generated": { "type": "string", "maxLength": 40 },
+    "source": { "type": "string", "maxLength": 80, "description": "thread id or machine that produced the card" },
+    "blocks": { "type": "array", "minItems": 1, "maxItems": 30, "items": { "$ref": "#/$defs/block" } }
+  },
+  "$defs": {
+    "status": { "enum": ["ok", "wait", "block", "info"] },
+    "short": { "type": "string", "maxLength": 140 },
+    "repo": { "type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9][A-Za-z0-9-]*/(?!\\.{1,2}$)[A-Za-z0-9._-]+$" },
+    "url": { "type": "string", "maxLength": 400, "pattern": "^https://" },
+    "link": {
+      "description": "Exactly {label, repo, pr} for a GitHub PR (the URL is generated) or {label, url} for any other page.",
+      "anyOf": [
+        { "type": "object", "required": ["label", "repo", "pr"], "additionalProperties": false,
+          "properties": { "label": { "type": "string", "maxLength": 60 }, "repo": { "$ref": "#/$defs/repo" }, "pr": { "type": "integer", "minimum": 1 } } },
+        { "type": "object", "required": ["label", "url"], "additionalProperties": false,
+          "properties": { "label": { "type": "string", "maxLength": 60 }, "url": { "$ref": "#/$defs/url" } } }
+      ]
+    },
+    "block": {
+      "oneOf": [
+        { "$ref": "#/$defs/verdict" }, { "$ref": "#/$defs/pills" }, { "$ref": "#/$defs/checklist" },
+        { "$ref": "#/$defs/decision" }, { "$ref": "#/$defs/pr_review" }, { "$ref": "#/$defs/funnel" },
+        { "$ref": "#/$defs/table" }, { "$ref": "#/$defs/gauges" }, { "$ref": "#/$defs/timeline" },
+        { "$ref": "#/$defs/diff" }, { "$ref": "#/$defs/evidence" }, { "$ref": "#/$defs/text" },
+        { "$ref": "#/$defs/section" }, { "$ref": "#/$defs/owner_action" }
+      ]
+    },
+    "verdict": {
+      "description": "One per card, first block. Under 20 words.",
+      "type": "object", "required": ["type", "status", "label", "text"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "verdict" },
+        "status": { "$ref": "#/$defs/status" },
+        "label": { "type": "string", "maxLength": 24 },
+        "text": { "$ref": "#/$defs/short" },
+        "counts": { "type": "array", "maxItems": 4, "items": {
+          "type": "object", "required": ["label", "n"], "additionalProperties": false,
+          "properties": { "label": { "type": "string", "maxLength": 20 }, "n": { "type": "integer", "minimum": 0 }, "status": { "$ref": "#/$defs/status" } } } }
+      }
+    },
+    "pills": {
+      "type": "object", "required": ["type", "items"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "pills" },
+        "items": { "type": "array", "minItems": 1, "maxItems": 8, "items": {
+          "type": "object", "required": ["label", "status"], "additionalProperties": false,
+          "properties": { "label": { "type": "string", "maxLength": 30 }, "status": { "$ref": "#/$defs/status" } } } }
+      }
+    },
+    "checklist": {
+      "description": "Steps the owner runs. cmd is copyable and needs both machine and dir.",
+      "type": "object", "required": ["type", "title", "items"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "checklist" },
+        "title": { "type": "string", "maxLength": 60 },
+        "empty": { "type": "string", "maxLength": 60, "description": "text shown when items is empty, e.g. Nothing needs you" },
+        "items": { "type": "array", "maxItems": 12, "items": {
+          "type": "object", "required": ["text"], "additionalProperties": false,
+          "properties": {
+            "text": { "$ref": "#/$defs/short" },
+            "cmd": { "type": "string", "maxLength": 600 },
+            "machine": { "type": "string", "maxLength": 40 },
+            "dir": { "type": "string", "maxLength": 160 },
+            "link": { "$ref": "#/$defs/link" },
+            "done": { "type": "boolean" }
+          } } }
+      }
+    },
+    "decision": {
+      "description": "Numbered question, lettered options, recommended option first and marked rec.",
+      "type": "object", "required": ["type", "n", "question", "options"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "decision" },
+        "n": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "question": { "type": "string", "maxLength": 160 },
+        "options": { "type": "array", "minItems": 2, "maxItems": 4, "items": {
+          "type": "object", "required": ["key", "text"], "additionalProperties": false,
+          "properties": {
+            "key": { "enum": ["A", "B", "C", "D"] },
+            "text": { "type": "string", "maxLength": 120 },
+            "effect": { "$ref": "#/$defs/short" },
+            "rec": { "type": "boolean" }
+          } } },
+        "default": { "type": "string", "maxLength": 120 },
+        "deadline": { "type": "string", "maxLength": 40 }
+      }
+    },
+    "pr_review": {
+      "type": "object", "required": ["type", "repo", "number", "title", "verdict", "risk"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "pr_review" },
+        "repo": { "$ref": "#/$defs/repo" },
+        "number": { "type": "integer", "minimum": 1 },
+        "title": { "type": "string", "maxLength": 120 },
+        "verdict": { "enum": ["safe", "look", "dont"] },
+        "risk": { "enum": ["low", "medium", "high"] },
+        "risk_why": { "$ref": "#/$defs/short" },
+        "check": { "type": "string", "maxLength": 200, "description": "the one thing to check, file:line" },
+        "changed": { "type": "array", "maxItems": 5, "items": { "$ref": "#/$defs/short" } },
+        "verified": { "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/short" } },
+        "not_verified": { "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/short" } },
+        "files": { "type": "object", "additionalProperties": false, "properties": {
+          "read": { "$ref": "#/$defs/fileList" }, "skim": { "$ref": "#/$defs/fileList" }, "skip": { "$ref": "#/$defs/fileList" } } }
+      }
+    },
+    "owner_action": {
+      "description": "One step the owner does, display only. Track it in your own owner queue.",
+      "type": "object", "required": ["type", "title"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "owner_action" },
+        "title": { "type": "string", "maxLength": 80 },
+        "text": { "$ref": "#/$defs/short" },
+        "machine": { "type": "string", "maxLength": 40 },
+        "link": { "$ref": "#/$defs/link" }
+      }
+    },
+    "fileList": { "type": "array", "maxItems": 20, "items": {
+      "type": "object", "required": ["path"], "additionalProperties": false,
+      "properties": { "path": { "type": "string", "maxLength": 160 }, "lines": { "type": "string", "maxLength": 20 } } } },
+    "funnel": {
+      "type": "object", "required": ["type", "stages"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "funnel" },
+        "title": { "type": "string", "maxLength": 60 },
+        "stages": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
+          "type": "object", "required": ["label", "n"], "additionalProperties": false,
+          "properties": {
+            "label": { "type": "string", "maxLength": 30 },
+            "n": { "type": "integer", "minimum": 0 },
+            "stuck": { "type": "integer", "minimum": 0 },
+            "status": { "$ref": "#/$defs/status" },
+            "note": { "type": "string", "maxLength": 80 }
+          } } }
+      }
+    },
+    "table": {
+      "description": "Fleet table and any small grid. A cell is text or {text,status}.",
+      "type": "object", "required": ["type", "columns", "rows"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "table" },
+        "title": { "type": "string", "maxLength": 60 },
+        "columns": { "type": "array", "minItems": 1, "maxItems": 6, "items": { "type": "string", "maxLength": 24 } },
+        "rows": { "type": "array", "maxItems": 30, "items": { "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/cell" } } }
+      }
+    },
+    "cell": { "anyOf": [
+      { "type": "string", "maxLength": 80 },
+      { "type": "number" },
+      { "type": "object", "required": ["text", "status"], "additionalProperties": false,
+        "properties": { "text": { "type": "string", "maxLength": 80 }, "status": { "$ref": "#/$defs/status" } } } ] },
+    "gauges": {
+      "description": "Provider limits. Colour is computed: <60% green, <85% amber, else red; unknown is grey.",
+      "type": "object", "required": ["type", "items"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "gauges" },
+        "title": { "type": "string", "maxLength": 60 },
+        "items": { "type": "array", "minItems": 1, "maxItems": 10, "items": {
+          "type": "object", "required": ["label"], "additionalProperties": false,
+          "properties": {
+            "label": { "type": "string", "maxLength": 40 },
+            "pct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "window": { "type": "string", "maxLength": 20 },
+            "resets": { "type": "string", "maxLength": 30 },
+            "unknown": { "type": "string", "maxLength": 60, "description": "why there is no number" }
+          } } }
+      }
+    },
+    "timeline": {
+      "type": "object", "required": ["type", "events"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "timeline" },
+        "title": { "type": "string", "maxLength": 60 },
+        "events": { "type": "array", "minItems": 1, "maxItems": 15, "items": {
+          "type": "object", "required": ["at", "text"], "additionalProperties": false,
+          "properties": { "at": { "type": "string", "maxLength": 24 }, "text": { "$ref": "#/$defs/short" }, "status": { "$ref": "#/$defs/status" } } } }
+      }
+    },
+    "diff": {
+      "type": "object", "required": ["type", "files"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "diff" },
+        "title": { "type": "string", "maxLength": 60 },
+        "files": { "type": "array", "minItems": 1, "maxItems": 25, "items": {
+          "type": "object", "required": ["path", "add", "del"], "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string", "maxLength": 160 },
+            "add": { "type": "integer", "minimum": 0 }, "del": { "type": "integer", "minimum": 0 },
+            "kind": { "enum": ["read", "skim", "skip"] }
+          } } }
+      }
+    },
+    "evidence": {
+      "description": "Collapsed by default. Every claim is tagged verified or unverified.",
+      "type": "object", "required": ["type", "items"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "evidence" },
+        "title": { "type": "string", "maxLength": 60 },
+        "open": { "type": "boolean" },
+        "items": { "type": "array", "minItems": 1, "maxItems": 25, "items": {
+          "type": "object", "required": ["claim", "verified"], "additionalProperties": false,
+          "properties": { "claim": { "type": "string", "maxLength": 220 }, "verified": { "type": "boolean" }, "source": { "type": "string", "maxLength": 220 } } } }
+      }
+    },
+    "text": {
+      "type": "object", "required": ["type", "text"], "additionalProperties": false,
+      "properties": { "type": { "const": "text" }, "text": { "type": "string", "maxLength": 400 } }
+    },
+    "section": {
+      "description": "Progressive disclosure: a titled group, collapsed if collapsed=true. One level deep.",
+      "type": "object", "required": ["type", "title", "blocks"], "additionalProperties": false,
+      "properties": {
+        "type": { "const": "section" },
+        "title": { "type": "string", "maxLength": 60 },
+        "collapsed": { "type": "boolean" },
+        "blocks": { "type": "array", "minItems": 1, "maxItems": 12, "items": { "$ref": "#/$defs/block" } }
+      }
+    }
+  }
+}

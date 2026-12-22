@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""prod-guard: a Claude Code PreToolUse hook that puts a human in front of anything that could reach production.
+Python standard library only.
+
+Why: an agent "locally tested" a rollback script that contained a remote-login command for the production host and took
+the site down for hours. A regex cannot tell a read from a write, and that incident looked harmless, so every
+mention asks.
+
+What counts as production is local and untracked: one literal per line (host name, IP, login alias, account
+name, web-root path, deploy script name) in ~/.config/agent-practices/prod-hosts, or the file named by
+$PROD_GUARD_HOSTS. Lines starting with '#' are comments. Matching is case-insensitive. A line "mode: deny"
+denies instead of asking.
+
+Checked:
+  Bash      the command, and the content of every existing file the command names (a script it runs),
+            up to 2 MB each;
+  browser   tools whose name mentions fetch, browser, navigate or playwright: every string in the input.
+With no hosts file the hook passes everything (and install.sh warns). It never allows on its own: normal
+permission rules still apply on top of it. Asks are appended to ~/.config/agent-practices/prod-guard.log.
+"""
+import datetime
+import json
+import os
+import re
+import shlex
+import sys
+
+MAX_BYTES = 2_000_000
+BROWSER_TOOL = re.compile(r"fetch|browser|navigate|playwright", re.IGNORECASE)
+
+
+def config_path():
+    return os.environ.get("PROD_GUARD_HOSTS") or os.path.expanduser("~/.config/agent-practices/prod-hosts")
+
+
+def load():
+    try:
+        with open(config_path(), encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f.read().splitlines()]
+    except OSError:
+        return [], "ask"
+    mode = "ask"
+    entries = []
+    for ln in lines:
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.lower().replace(" ", "") in ("mode:deny", "mode:ask"):
+            mode = ln.split(":", 1)[1].strip().lower()
+            continue
+        entries.append(ln.lower())
+    return entries, mode
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from strings(v)
+
+
+def referenced_files(command, cwd):
+    try:
+        tokens = shlex.split(command, comments=True)
+    except ValueError:
+        tokens = command.split()
+    for t in tokens:
+        if t.startswith("-") or len(t) > 4096:
+            continue
+        path = os.path.expanduser(t)
+        if cwd and not os.path.isabs(path):
+            path = os.path.join(cwd, path)
+        if os.path.isfile(path):
+            yield path
+
+
+def hit(text, entries):
+    low = text.lower()
+    return any(e in low for e in entries)
+
+
+def check(event, entries):
+    tool = event.get("tool_name") or ""
+    data = event.get("tool_input") or {}
+    if tool == "Bash":
+        command = data.get("command") or ""
+        if hit(command, entries):
+            return "the command names a production host or its tooling."
+        for path in referenced_files(command, event.get("cwd")):
+            try:
+                with open(path, "rb") as f:
+                    content = f.read(MAX_BYTES).decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            if hit(content, entries):
+                return f"the command runs or reads {os.path.basename(path)}, which names a production host."
+        return None
+    if BROWSER_TOOL.search(tool) and any(hit(s, entries) for s in strings(data)):
+        return "the browser or fetch target is production."
+    return None
+
+
+def main():
+    entries, mode = load()
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        event = {}
+    if not entries:
+        return 0
+    reason = check(event, entries) if event else "the hook input was not valid JSON."
+    if not reason:
+        return 0
+    try:
+        with open(os.path.expanduser("~/.config/agent-practices/prod-guard.log"), "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')} {mode.upper()} "
+                    f"{event.get('tool_name', '?')}: {reason}\n")
+    except OSError:
+        pass
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": mode,
+        "permissionDecisionReason": "PRODUCTION GUARD: " + reason + " Agents do not write to or change production. "
+        "Approve only if the owner asked for this exact action in this session; an agent hands over a runbook instead."}}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

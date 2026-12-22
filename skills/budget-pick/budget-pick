@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""budget-pick: pick the subscription a new piece of agent work should run on. Python standard library only.
+
+The accounts, their reserves and the caps come from a config file, never from this script:
+  --config FILE, else $BUDGET_PICK_CONFIG, else ~/.config/agent-practices/budget.json
+(see budget.example.json next to this script).
+
+Usage numbers come from the config's "usage_command" (a command that prints JSON on stdout), or from
+--usage FILE. The JSON shape is {"accounts": [{"label", "enabled", "status", "limitWindows": [
+{"windowMinutes": 10080 | 300, "utilization": 0..1, "resetAt": <epoch ms>}]}]}.
+
+  budget-pick                       table of every account: used, ceiling, spare, and the picks
+  budget-pick pick [--kind review|build|gather|orchestrate] [--json]
+      review:      only accounts of kind "claude" (or the config's "review_kinds"): reviewers and judges
+                   stay on the strong model, never moved to a weaker one to save budget
+      build/gather: any account
+      orchestrate: the config's "orchestrator_account" up to "orchestrate_cap", then like build
+Prints the account's "provider" value, or "wait" when none has room. Reads only; changes nothing.
+
+Rules (all from the config):
+  - no account goes above "cap" % of its weekly limit; new work stops "margin" points earlier;
+  - an account keeps "reserve_per_working_day" % per working day (Mon-Fri in "timezone", today included,
+    up to its reset) left for its owner;
+  - an account whose 5-hour window is at or above "five_hour_cap" is skipped;
+  - accounts with "last_resort": true are used only when no other account has room;
+  - among the rest, the one with the most spare % per hour until its reset wins (use it or lose it).
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+DEFAULTS = {"cap": 96.0, "margin": 2.0, "five_hour_cap": 0.90, "timezone": "UTC", "review_kinds": ["claude"],
+            "orchestrator_account": None, "orchestrate_cap": 98.0, "usage_command": None}
+WEEK, FIVE_HOURS = 10080, 300
+
+
+def fail(msg, code=2):
+    print(f"budget-pick: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config(path):
+    path = path or os.environ.get("BUDGET_PICK_CONFIG") or os.path.expanduser("~/.config/agent-practices/budget.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        fail(f"no config at {path}; copy budget.example.json there and fill in your accounts")
+    except json.JSONDecodeError as e:
+        fail(f"{path} is not valid JSON: {e}")
+    if not isinstance(cfg.get("accounts"), list) or not cfg["accounts"]:
+        fail(f"{path} has no accounts")
+    for a in cfg["accounts"]:
+        for key in ("label", "provider", "kind"):
+            if not isinstance(a.get(key), str) or not a[key]:
+                fail(f"{path}: every account needs a string {key!r}")
+    return {**DEFAULTS, **cfg}
+
+
+def load_usage(cfg, usage_path):
+    if usage_path:
+        with open(usage_path, encoding="utf-8") as f:
+            return json.load(f)
+    if not cfg["usage_command"]:
+        fail("no usage source: set usage_command in the config or pass --usage FILE")
+    argv = cfg["usage_command"] if isinstance(cfg["usage_command"], list) else shlex.split(cfg["usage_command"])
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        fail(f"usage_command failed: {e}")
+    return json.loads(out)
+
+
+def working_days(now, reset, tz):
+    days, d, end = 0, now.astimezone(tz).date(), reset.astimezone(tz).date()
+    while d <= end:
+        if d.weekday() < 5:
+            days += 1
+        d += timedelta(days=1)
+    return days
+
+
+def accounts(cfg, usage, now=None):
+    tz = ZoneInfo(cfg["timezone"])
+    now = now or datetime.now(timezone.utc)
+    rules = {a["label"]: a for a in cfg["accounts"]}
+    out = []
+    for raw in usage.get("accounts", []):
+        rule = rules.get(raw.get("label"))
+        if not rule or not raw.get("enabled", True) or raw.get("status", "ready") != "ready":
+            continue
+        windows = raw.get("limitWindows", [])
+        week = next((w for w in windows if w.get("windowMinutes") == WEEK), None)
+        five = next((w for w in windows if w.get("windowMinutes") == FIVE_HOURS), None)
+        if not week:
+            continue
+        reset = datetime.fromtimestamp(week["resetAt"] / 1000, timezone.utc)
+        used = week["utilization"] * 100
+        wd = working_days(now, reset, tz)
+        reserve = float(rule.get("reserve_per_working_day", 0)) * wd
+        ceiling = min(float(cfg["cap"]), 100 - reserve)
+        spare = ceiling - float(cfg["margin"]) - used
+        hours = max((reset - now).total_seconds() / 3600, 1)
+        busy5 = bool(five and five["utilization"] >= float(cfg["five_hour_cap"]))
+        out.append(dict(label=rule["label"], provider=rule["provider"], kind=rule["kind"],
+                        last_resort=bool(rule.get("last_resort")), used=round(used, 1), reserve=round(reserve),
+                        ceiling=round(ceiling), spare=round(spare), working_days=wd,
+                        reset=reset.isoformat(timespec="minutes"),
+                        five_hour=round(five["utilization"] * 100) if five else None, busy5=busy5,
+                        score=spare / hours))
+    return out
+
+
+def pick(cfg, accs, kind):
+    if kind == "orchestrate":
+        home = next((a for a in accs if a["label"] == cfg["orchestrator_account"]), None)
+        if home and home["used"] < float(cfg["orchestrate_cap"]) and not home["busy5"]:
+            return home
+        kind = "build"
+    ok = [a for a in accs if a["spare"] > 0 and not a["busy5"] and (kind != "review" or a["kind"] in cfg["review_kinds"])]
+    main = [a for a in ok if not a["last_resort"]]
+    return max(main or ok, key=lambda a: a["score"]) if ok else None
+
+
+def main(argv):
+    args, opts = [], {}
+    it = iter(argv)
+    for a in it:
+        if a in ("--kind", "--config", "--usage"):
+            opts[a] = next(it, None)
+            if opts[a] is None:
+                fail(f"{a} needs a value")
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            args.append(a)
+    kind = opts.get("--kind", "build")
+    if kind not in ("review", "build", "gather", "orchestrate"):
+        fail(f"unknown kind {kind!r}")
+    if args not in ([], ["pick"], ["pick", "--json"]):
+        fail("usage: budget-pick [pick [--kind K] [--json]] [--config FILE] [--usage FILE]")
+    cfg = load_config(opts.get("--config"))
+    accs = accounts(cfg, load_usage(cfg, opts.get("--usage")))
+    if args[:1] == ["pick"]:
+        best = pick(cfg, accs, kind)
+        if "--json" in args:
+            print(json.dumps({"provider": best["provider"] if best else "wait", "kind": kind, "accounts": accs}))
+        else:
+            print(best["provider"] if best else "wait")
+        return 0
+    print(f"{'account':16} {'used':>5} {'ceiling':>8} {'spare':>6} {'5h':>4}  resets (UTC)")
+    for a in accs:
+        five = f"{a['five_hour']}%" if a["five_hour"] is not None else "-"
+        print(f"{a['label']:16} {a['used']:>4.0f}% {a['ceiling']:>7}% {a['spare']:>5}% {five:>4}  {a['reset']}"
+              f"  ({a['working_days']} working days)")
+    for k in ("review", "build", "orchestrate"):
+        b = pick(cfg, accs, k)
+        print(f"pick --kind {k}: {b['provider'] if b else 'wait'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

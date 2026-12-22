@@ -1,0 +1,12 @@
+{
+  "_comment": "Copy and edit. login: the account gh must act as (leave empty to skip the check). Models are examples; use your strongest model for the judge.",
+  "login": "",
+  "codex_home": "~/.config/agent-practices/codex-review",
+  "reviewers": [
+    {"name": "code", "runner": "claude", "model": "claude-sonnet-5-5", "charter": "charters/code.md"},
+    {"name": "security", "runner": "claude", "model": "claude-sonnet-5-5", "charter": "charters/security.md"},
+    {"name": "tests", "runner": "claude", "model": "claude-sonnet-5-5", "charter": "charters/tests.md"},
+    {"name": "codex", "runner": "codex", "model": "gpt-5-codex", "charter": "charters/code.md"}
+  ],
+  "judge": {"name": "judge", "runner": "claude", "model": "claude-opus-5-5", "charter": "charters/judge.md"}
+}

@@ -1,0 +1,17 @@
+{"v":1,"title":"Morning brief · example data","generated":"2026-12-19 07:00","source":"build server",
+"blocks":[
+{"type":"verdict","status":"wait","label":"WAITING ON YOU","text":"Two decisions and a PR review need you.","counts":[{"label":"done","n":7,"status":"ok"},{"label":"waiting","n":3,"status":"wait"},{"label":"blocked","n":1,"status":"block"}]},
+{"type":"checklist","title":"Needs me","items":[
+ {"text":"Check the retry fix.","link":{"label":"Review PR 42","repo":"example-org/example-app","pr":42}}]},
+{"type":"decision","n":1,"question":"How should agents render reports?","options":[
+ {"key":"A","text":"Shared skill + JSON cards (this prototype)","effect":"Works today, no plugin, every provider","rec":true},
+ {"key":"B","text":"Install a marketplace renderer plugin","effect":"Native cards; third-party full-trust code"},
+ {"key":"C","text":"Keep hand-written HTML","effect":"No work; inconsistent output"}],
+ "default":"Shared skill","deadline":"Mon 12:00"},
+{"type":"decision","n":2,"question":"Push notifications while away?","options":[
+ {"key":"A","text":"Input-only pushes + 07:00 digest","rec":true},
+ {"key":"B","text":"Push every finished turn (today)"}],"default":"Daily digest"},
+{"type":"evidence","items":[
+ {"claim":"inlineVisEmbedAssets is off, so reports must be single self-contained files","verified":true,"source":"2026-12-19"},
+ {"claim":"Android app renders third-party code-fence plugins","verified":false}]}
+]}
