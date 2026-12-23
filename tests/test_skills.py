@@ -85,6 +85,14 @@ class Evidence(unittest.TestCase):
         with open(os.path.join(ROOT, "templates", "evidence.md")) as f:
             self.assertEqual(self.check(f.read()).returncode, 1)
 
+    def test_empty_not_verified_followed_by_a_sibling_fails(self):
+        body = "## Evidence\n- Commit: abc1234\n- Artifacts: run.log\n- Not verified:\n- Side effects: none\n"
+        r = self.check(body)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no-not-verified", r.stdout)
+        nested = "## Evidence\n- Commit: abc1234\n- Artifacts: run.log\n- Not verified:\n  - CI on macOS\n"
+        self.assertEqual(self.check(nested).returncode, 0)
+
     def test_stale_commit(self):
         body = "## Evidence\n- Commit: abc1234\n- Artifacts: run.log\n- Not verified: nothing\n"
         self.assertEqual(self.check(body, "--head", "fff9999").returncode, 1)
@@ -152,17 +160,42 @@ class ReportCards(unittest.TestCase):
             with open(out) as f:
                 self.assertIn("data-report-card", f.read())
 
-    def test_rejects_secret_and_unknown_host(self):
+    def check_spec(self, blocks, env=None):
         with tempfile.TemporaryDirectory() as d:
-            spec = {"v": 1, "title": "t", "blocks": [
-                {"type": "verdict", "status": "ok", "label": "OK", "text": "token " + "gh" + "p_" + "a" * 36},
-                {"type": "owner_action", "title": "x", "link": {"label": "l", "url": "https://other.example.org/x"}}]}
             p = os.path.join(d, "s.json")
             with open(p, "w") as f:
-                json.dump(spec, f)
-            r = run(["node", self.card, "check", p])
-            self.assertEqual(r.returncode, 1)
+                json.dump({"v": 1, "title": "t", "blocks": blocks}, f)
+            return run(["node", self.card, "check", p], env={**os.environ, **(env or {})})
 
+    VERDICT = {"type": "verdict", "status": "ok", "label": "OK", "text": "All good."}
+
+    def test_rejects_a_secret(self):
+        bad = dict(self.VERDICT, text="token " + "gh" + "p_" + "a" * 36)
+        r = self.check_spec([bad])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("secret", r.stderr)
+
+    def test_link_allowlist(self):
+        action = {"type": "owner_action", "title": "x", "link": {"label": "l", "url": "https://other.example.org/x"}}
+        r = self.check_spec([self.VERDICT, action])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("allowed HTTPS host", r.stderr)
+        r = self.check_spec([self.VERDICT, action], env={"REPORT_CARDS_LINK_HOSTS": "other.example.org"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_first_block_must_be_a_verdict_and_md_escapes(self):
+        r = self.check_spec([{"type": "text", "text": "hi"}])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("first block must be a verdict", r.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.json")
+            with open(p, "w") as f:
+                json.dump({"v": 1, "title": "t", "blocks": [dict(self.VERDICT, text="a <b>bold</b> claim")]}, f)
+            out = os.path.join(d, "c.html")
+            r = run(["node", self.card, "html", p, "-o", out])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out) as f:
+                self.assertNotIn("<b>bold</b>", f.read())  # spec data is inlined as escaped JSON, never as HTML
 
 if __name__ == "__main__":
     unittest.main()

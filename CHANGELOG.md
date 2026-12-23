@@ -28,3 +28,16 @@
 - review.py: no instructions or repo in the home folder above a reviewer; `--post` needs a login; a bad config
   exits 3; review pages are read correctly.
 - Tests for the pre-commit hook, overlays never being read, every evasion above, and isolation the fakes check.
+
+### Fixed (review round 2)
+
+- git-guard: `bash -o pipefail -c`, `env -S`, shells reading a pipe or here-string (ask), `hooksPath` in any
+  form, `GIT_CONFIG_*` (ask), refspecs with shell expansion (ask), `HEAD:heads/main`, `gh api` writes to refs,
+  contents or branch settings, GraphQL ref mutations or queries from a file (ask); both guards ask on input they
+  cannot read instead of failing open. The docs now say the hook is an early warning and the server is the
+  boundary.
+- CI: the deny-list secret is never reachable from a `pull_request` run; pull requests get it only through a
+  `pull_request_target` job that runs the base branch's workflow and gate under a `privacy-gate` environment.
+- privacy gate: added lines that start with `++ ` are scanned.
+- evidence.py: an empty "Not verified:" followed by a sibling bullet fails.
+- Tests split for the report-card secret and link-host rules, md and HTML escaping.

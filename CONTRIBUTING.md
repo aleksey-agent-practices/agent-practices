@@ -18,9 +18,11 @@ and `github.com`, absolute home paths, and every word on the deny list.
   hosts, id prefixes) one per line in `.privacy-denylist` at the repo root (an entry matches whole words; a
   `*` at either end drops that boundary, so `acme*` also matches `AcmeClient`) (it is git-ignored), or in the
   `PRIVACY_DENYLIST` environment variable. Locally, without a deny list the gate fails on purpose. In CI the
-  list comes from the `PRIVACY_DENYLIST` secret; while that secret is not set (and on fork PRs, which cannot
-  read it), CI runs the built-in rules only and shows a warning that the deny list was skipped, so run the
-  gate locally with your list before you push.
+  list comes from the `PRIVACY_DENYLIST` secret in a GitHub environment named `privacy-gate` whose deployment
+  branches are limited to `main`. Pull requests get the deny list only through the `privacy-gate-denylist`
+  job, which runs the base branch's workflow and gate and reads the change as data; the `privacy-gate` job on
+  a pull request has no secret. While the secret is not set, CI runs the built-in rules only and shows a
+  warning that the deny list was skipped, so run the gate locally with your list before you push.
 - Run it before every push: `python3 scripts/privacy-gate.py`. With `--commits origin/main..HEAD` it also
   checks your commit messages and every line your commits add, so data you added and removed again (still in
   the public history) is caught too.

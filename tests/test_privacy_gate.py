@@ -125,6 +125,13 @@ class PlantedCases(unittest.TestCase):
             r = gate("--commits", "HEAD~2..HEAD", cwd=d)
             self.assertEqual(r.returncode, 1, r.stdout)  # the history is not
             self.assertIn("notes.md (added lines):1: email", r.stdout)
+            # an added line that itself starts with "++ " is still added content
+            with open(os.path.join(d, "notes.md"), "w") as f:
+                f.write("clean\n++ " + PLANTED["email"] + "\n")
+            git("commit", "-q", "-am", "plus-plus")
+            r = gate("--commits", "HEAD~1..HEAD", cwd=d)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("notes.md (added lines):1: email", r.stdout)
 
     def test_denylist_from_untracked_file(self):
         with tempfile.TemporaryDirectory() as d:

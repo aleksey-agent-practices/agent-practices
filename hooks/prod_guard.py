@@ -130,10 +130,13 @@ def main():
         event = json.load(sys.stdin)
     except ValueError:
         event = None
-    if event is None:
-        reason = "the hook input was not valid JSON." if entries else None
+    if not isinstance(event, dict):
+        event, reason = {}, "the hook input was not a JSON object."  # fail closed: ask, never pass unseen
     else:
-        reason = guard_config(event) or check(event, entries)
+        try:
+            reason = guard_config(event) or check(event, entries)
+        except Exception as e:  # noqa: BLE001 - any crash must ask, not fail open
+            reason = f"the guard could not check this call ({type(e).__name__})."
     if not reason:
         return 0
     try:
@@ -147,7 +150,6 @@ def main():
         "permissionDecisionReason": "PRODUCTION GUARD: " + reason + " Agents do not write to or change production. "
         "Approve only if the owner asked for this exact action in this session; an agent hands over a runbook instead."}}))
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

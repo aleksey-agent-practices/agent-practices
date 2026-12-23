@@ -39,6 +39,9 @@ git clone https://github.com/<owner>/agent-practices.git && cd agent-practices
 - It never reads or writes `overlays/`. Fill an overlay by hand and keep it private.
 - `--pre-commit yes` installs the privacy gate as a pre-commit hook in this checkout (for contributors).
 
+The hooks catch the usual mistakes early; they are not a security boundary. Protect your branches on the
+server too (a rule that requires a pull request, and agent tokens that cannot bypass it).
+
 Then configure, all in untracked files:
 
 - `~/.config/agent-practices/prod-hosts`: your production hosts (see `hooks/prod-hosts.example`);

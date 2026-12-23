@@ -63,7 +63,8 @@ does. Before acting on a go, re-read the target (head SHA, checks, review state)
 
 Guards (`git-guard`, `prod-guard`, any others you install) run as hooks before a tool call. A denial or an
 "ask" means: stop and ask the owner. Never route around a guard: not with another tool, another shell, a
-wrapper script, or another account.
+wrapper script, or another account. A hook that reads shell text is an early warning, not the boundary: the
+boundary is server-side (branch rules that require a pull request, agent tokens that cannot bypass them).
 
 ## Git and identity
 

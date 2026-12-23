@@ -12,7 +12,14 @@ Denied:
     mutations) and any gh command with --admin (it bypasses branch rules).
 Asked (a human approves): a push whose target cannot be worked out, and git -c alias.* (an alias can
 stand for any command).
+Asked as well: refspecs with shell expansion ($VAR, $(...), {..}, ~), GIT_CONFIG_* variables, a shell that
+reads commands from a pipe or a here-string, and GraphQL calls that change refs or read their query from a file.
 Everything else passes silently. A denial means: stop and ask the human. Never route around it.
+
+Boundary: this hook reads shell text, and no parser of shell text sees every form a command can take (find
+-exec, a script file, an alias defined earlier). It is an early warning that catches the usual mistakes, not
+the security boundary. The boundary is on the server: branch rules that require a pull request on protected
+branches, and agent tokens that cannot bypass them. Configure both.
 
 Protected branches: the "protected_branches" list in ~/.config/agent-practices/git-guard.json (or the file
 named by $GIT_GUARD_CONFIG), as shell globs. Default: main, master, release/*.
@@ -49,6 +56,8 @@ DANGEROUS_LONG = ("--force", "--force-with-lease", "--force-if-includes", "--mir
                   "--all", "--no-verify")
 GH_VALUE_OPTS = {"-R", "--repo", "--hostname", "-X", "--method", "-f", "--raw-field", "-F", "--field", "-H",
                  "--header", "-q", "--jq", "-t", "--template", "--input", "-p", "--preview", "--cache"}
+GRAPHQL_REFS = re.compile(r"updateRefs?\b|createRef\b|deleteRef\b|createCommitOnBranch|updateBranchProtectionRule|"
+                          r"deleteBranchProtectionRule", re.IGNORECASE)
 GRAPHQL_MERGE = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch", re.IGNORECASE)
 
 
@@ -93,6 +102,15 @@ def unwrap(tokens):
                     break
                 if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) and name == "env":
                     i += 1
+                elif name == "env" and (t in ("-S", "--split-string") or t.startswith(("-S", "--split-string="))):
+                    # env -S 'cmd args': the value is itself the command line
+                    value = t.split("=", 1)[1] if t.startswith("--split-string=") else (
+                        t[2:] if len(t) > 2 and t.startswith("-S") else (tokens[i + 1] if i + 1 < len(tokens) else ""))
+                    rest = tokens[i + (1 if t not in ("-S", "--split-string") else 2):]
+                    try:
+                        return unwrap(shlex.split(value) + rest)
+                    except ValueError:
+                        return ["env-split-unparsed"]
                 elif t.startswith("-"):
                     i += 2 if (t in value_opts and "=" not in t) else 1
                 else:
@@ -103,13 +121,22 @@ def unwrap(tokens):
 
 
 def shell_body(tokens):
-    """The -c string of a shell call (bash -c, -lc, -ec, --login -c ...), or None."""
-    for i, t in enumerate(tokens[1:], 1):
+    """The -c string of a shell call (bash -c, -lc, -ec, -o pipefail -c, --login -c ...); "" when the shell
+    reads its commands from stdin (a pipe or a here-string), which this hook cannot see; None for a script."""
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
         if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t):
-            return tokens[i + 1] if i + 1 < len(tokens) else None
-        if not t.startswith("-"):
+            return tokens[i + 1] if i + 1 < len(tokens) else ""
+        if t in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if t in ("-s", "-") or re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", t) or t.startswith("<"):
+            return ""  # -s, a here-string (<<<), a here-doc (<<) or a redirect (<) all feed stdin
+        if not t.startswith(("-", "+")):
             return None
-    return None
+        i += 1
+    return ""
 
 
 def split_commands(command, depth=0):
@@ -140,6 +167,8 @@ def split_commands(command, depth=0):
             body = shell_body(tokens)
             if body:
                 out += split_commands(body, depth + 1)
+            elif body == "":
+                out.append(["<shell-reading-stdin>"])
         if name == "eval":
             out += split_commands(" ".join(tokens[1:]), depth + 1)
     for body in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", command):
@@ -223,8 +252,12 @@ def check_push(args, cwd, patterns):
             return "deny", "a '+' refspec is a force-push."
         if spec.startswith(":"):
             return "deny", "a ':' refspec deletes a remote branch."
+        if any(c in spec for c in "$`{~"):
+            return "ask", f"the refspec '{spec}' uses shell expansion this hook cannot resolve."
         src, _, dst = spec.partition(":")
         target = dst or src
+        if target.startswith("heads/"):
+            target = "refs/" + target  # git resolves an unqualified heads/<name> as a branch
         if any(c in target for c in "*?["):
             return "deny", f"the glob refspec '{spec}' can push protected branches."
         if target in ("HEAD", "@"):
@@ -241,9 +274,11 @@ def check_push(args, cwd, patterns):
 def check_gh(tokens):
     if any(t == "--admin" or t.startswith("--admin=") for t in tokens):
         return "deny", "--admin bypasses branch rules."
-    words, i, method, fields = [], 1, None, []
+    words, i, method, fields, has_input = [], 1, None, [], False
     while i < len(tokens):
         t = tokens[i]
+        if t == "--input" or t.startswith("--input="):
+            has_input = True
         if t in GH_VALUE_OPTS:
             value = tokens[i + 1] if i + 1 < len(tokens) else ""
             if t in ("-X", "--method"):
@@ -270,11 +305,19 @@ def check_gh(tokens):
             return "deny", "the REST merge endpoint merges a pull request; the owner merges."
         if path.startswith("graphql") and GRAPHQL_MERGE.search(" ".join(fields)):
             return "deny", "the GraphQL merge and auto-merge mutations merge a pull request; the owner merges."
+        writes = method in ("POST", "PUT", "PATCH", "DELETE") or (method is None and (fields or has_input))
+        if writes and re.search(r"(?:^|/)git/refs\b|/contents/|/branches/[^/]+/(?:protection|rename)", path):
+            return "deny", "gh api writes to refs, file contents or branch settings bypass pull requests."
+        if path.startswith("graphql") and (has_input or any("@" in f for f in fields) or
+                                           GRAPHQL_REFS.search(" ".join(fields))):
+            return "ask", "a GraphQL call that changes refs or commits, or whose query comes from a file, is not checked."
     return None
 
 
 def check_tokens(tokens, cwd, patterns):
     name = os.path.basename(tokens[0])
+    if name in ("<shell-reading-stdin>", "env-split-unparsed"):
+        return "ask", "a shell that reads its commands from a pipe, a here-string or an unparsable env -S is not checked."
     if name == "gh":
         return check_gh(tokens)
     sub, args, git_c, configs = git_subcommand(tokens)
@@ -306,6 +349,10 @@ def check(event):
     command = (event.get("tool_input") or {}).get("command") or ""
     if not command.strip():
         return None
+    if re.search(r"hookspath", command, re.IGNORECASE):
+        return "deny", "changing core.hooksPath (in any form) skips the configured hooks, the privacy gate among them."
+    if re.search(r"\bGIT_CONFIG_(?:COUNT|KEY_\w+|VALUE_\w+|PARAMETERS|GLOBAL|SYSTEM)\b", command):
+        return "ask", "GIT_CONFIG_* variables can change any git setting for this command; it is not checked."
     try:
         commands = split_commands(command)
     except ValueError as e:
@@ -334,11 +381,15 @@ def main():
         event = json.load(sys.stdin)
     except ValueError:
         return decision("ask", "the hook input was not valid JSON.")
-    result = check(event)
+    if not isinstance(event, dict):
+        return decision("ask", "the hook input was not a JSON object.")
+    try:
+        result = check(event)
+    except Exception as e:  # noqa: BLE001 - any crash must ask, not fail open
+        result = ("ask", f"the guard could not check this command ({type(e).__name__}).")
     if result:
         return decision(*result)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

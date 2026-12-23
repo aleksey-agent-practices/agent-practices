@@ -82,8 +82,11 @@ def rule_not_verified(prose, blocks, head):
             continue
         if match.group(1).strip(" \t*_:|-–—"):
             return None
+        # An empty "Not verified:" counts only when the next line is its own sub-item (indented deeper);
+        # the next sibling bullet or paragraph is not an answer to it.
         rest = [x for x in prose[i + 1:] if x.strip()]
-        if rest and not HEADING.match(rest[0]):
+        indent = len(line) - len(line.lstrip())
+        if rest and not HEADING.match(rest[0]) and len(rest[0]) - len(rest[0].lstrip()) > indent:
             return None
         return 'no-not-verified: the "Not verified" entry is empty (write what you could not check, or "nothing")'
     return 'no-not-verified: the Evidence section has no "Not verified" entry'

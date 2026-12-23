@@ -230,14 +230,25 @@ def main(argv):
             findings += scan_text(f"commit {sha[:12]}", body, deny, commit=True)
             diff = subprocess.run(["git", "-C", root, "show", "--format=", "--unified=0", "--no-color",
                                    "--diff-filter=d", sha], capture_output=True).stdout.decode("utf-8", "replace")
-            path, added = "?", []
-            for line in diff.splitlines() + ["+++ end"]:
-                if line.startswith("+++ "):
-                    if added:
-                        findings += scan_text(f"commit {sha[:12]} {path} (added lines)", "\n".join(added), deny)
-                    path, added = line[4:].removeprefix("b/"), []
-                elif line.startswith("+") and path != "/dev/null":
+            # A file starts at "diff --git"; its "+++" header comes before the first "@@" hunk. Inside a hunk
+            # every line starting with "+" is added content, even one that itself starts with "++ ".
+            path, added, in_hunk = "?", [], False
+
+            def flush():
+                if added:
+                    findings.extend(scan_text(f"commit {sha[:12]} {path} (added lines)", "\n".join(added), deny))
+            for line in diff.splitlines():
+                if line.startswith("diff --git "):
+                    flush()
+                    path, added, in_hunk = line.rsplit(" b/", 1)[-1], [], False
+                elif not in_hunk and line.startswith("+++ "):
+                    target = line[4:]
+                    path = target.removeprefix("b/") if target != "/dev/null" else path
+                elif line.startswith("@@"):
+                    in_hunk = True
+                elif in_hunk and line.startswith("+"):
                     added.append(line[1:])
+            flush()
 
     for name, number, rule, shown in findings:
         where = f"{name}:{number}" if number else name
