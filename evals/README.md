@@ -11,7 +11,7 @@ reviewed there. Until then, the deterministic parts are covered by `tests/` in t
 | Check | Where |
 |---|---|
 | Privacy gate fails on planted secrets, emails, IPs, hosts, home paths, ids and deny-list words | `tests/test_privacy_gate.py` |
-| Guards deny pushes to protected branches, force-pushes, merges, `--admin`; ask on production | `tests/test_hooks.py` |
+| prod-guard asks on production hosts and on changes to guard config; fails closed on bad input | `tests/test_hooks.py` |
 | Review rules: unruled critical blocks, non-isolated reviewer counts as nothing, never approves | `tests/test_review.py` |
 | Evidence checker rejects incomplete Evidence sections | `tests/test_skills.py` |
 | Installer is idempotent and leaves foreign text, hooks and skills alone | `tests/test_install.py` |

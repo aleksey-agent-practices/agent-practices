@@ -72,6 +72,18 @@ class PlantedCases(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertNotIn(WORD.lower(), (r.stdout + r.stderr).lower())
 
+    def test_hidden_denylist_locations(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "secret-spot.md")
+            with open(path, "w") as f:
+                f.write("clean\n" + PLANTED["denylist"] + "\n" + PLANTED["email"] + "\n")
+            r = gate(path, "--hide-denylist-locations", cwd=d)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("1 deny-list hit(s); locations hidden", r.stdout)
+            self.assertNotIn("secret-spot.md:2", r.stdout)
+            self.assertIn("secret-spot.md:3: email", r.stdout)  # other rules still show where
+            self.assertIn("FAIL 2 finding(s)", r.stdout)
+
     def test_denylist_in_file_name(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, f"notes-{WORD}.md")

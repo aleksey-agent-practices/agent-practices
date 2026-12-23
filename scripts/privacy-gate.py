@@ -30,6 +30,8 @@ on GitHub Actions the notice is also an annotation). --no-denylist skips it sile
 
 Deny-list hits never print the matched entry or the line, only file:line and the rule, so CI logs do not
 publish the private words the list exists to hide. Other rules print the matched text with its middle masked.
+--hide-denylist-locations prints only the number of deny-list hits, not where they are, for runs whose log
+an untrusted author can read (a pull request from a fork): file:line would let them probe for the words.
 Exit codes: 0 clean, 1 findings, 2 bad usage or no deny list.
 """
 import argparse
@@ -178,6 +180,8 @@ def main(argv):
     ap.add_argument("--allow-missing-denylist", action="store_true",
                     help="with no deny list, run the built-in rules and print a notice instead of failing")
     ap.add_argument("--no-denylist", action="store_true", help="run without a deny list (tests only)")
+    ap.add_argument("--hide-denylist-locations", action="store_true",
+                    help="print only the count of deny-list hits, not their file:line (logs untrusted authors read)")
     args = ap.parse_args(argv)
 
     root = repo_root()
@@ -250,12 +254,18 @@ def main(argv):
                     added.append(line[1:])
             flush()
 
+    hidden = 0
     for name, number, rule, shown in findings:
+        if args.hide_denylist_locations and rule.startswith("denylist"):
+            hidden += 1
+            continue
         where = f"{name}:{number}" if number else name
         print(f"privacy-gate: {where}: {rule}" + (f" ({shown})" if shown else ""))
     summary = (f"{scanned} item(s) scanned, {len(skipped)} binary or unreadable skipped, "
                f"deny list: {len(entries)} entr{'y' if len(entries) == 1 else 'ies'} from "
                f"{' + '.join(sources) or 'nowhere'}" + (" (SKIPPED)" if skipped_note else ""))
+    if hidden:
+        print(f"privacy-gate: {hidden} deny-list hit(s); locations hidden. Run the gate locally with the deny list.")
     if findings:
         print(f"privacy-gate: FAIL {len(findings)} finding(s); {summary}")
         return 1

@@ -23,7 +23,7 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BEGIN, END = "<!-- agent-practices:begin -->", "<!-- agent-practices:end -->"
 MARKER = ".agent-practices-managed"
-HOOKS = [("Bash", "git_guard.py"), ("*", "prod_guard.py")]
+HOOKS = [("*", "prod_guard.py")]
 HOOK_TAG = "/agent-practices/hooks/"
 
 

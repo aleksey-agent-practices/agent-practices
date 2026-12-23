@@ -13,7 +13,14 @@ case-insensitive. A line "mode: deny" denies instead of asking.
 
 Guard config is protected too, hosts file or not: a Bash command, or a Write/Edit/MultiEdit/NotebookEdit,
 that names .config/agent-practices, .local/share/agent-practices or .claude/settings(.local).json asks first,
-so an agent cannot quietly delete the hosts list, edit git-guard.json or unhook the guards.
+so an agent cannot quietly delete the hosts list, edit guard config or unhook the guards. A Bash command that
+names one of those parent folders (.config, .local/share, .claude) and also agent-practices or
+settings(.local).json anywhere asks too, which covers "cd ~/.config && rm -rf agent-practices".
+
+Limits: this reads command text, not what the shell will do. Globs (.conf*/agent-*), variables, command
+substitution, encoded strings and scripts that build the path at run time can get past it. It is a layer that
+catches the common mistakes; file permissions and keeping production credentials off the agent's machine are the
+boundary.
 
 Checked:
   Bash      the command, and the content of every existing file the command names (a script it runs),
@@ -33,6 +40,9 @@ MAX_BYTES = 2_000_000
 BROWSER_TOOL = re.compile(r"fetch|browser|navigate|playwright", re.IGNORECASE)
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 GUARD_PATHS = re.compile(r"\.config/agent-practices|\.local/share/agent-practices|\.claude/settings(?:\.local)?\.json")
+# Split forms such as "cd ~/.config && rm -rf agent-practices": a parent folder and a guard name in one command.
+GUARD_PARENTS = re.compile(r"(?:^|[\s/~'\"=;&|(])\.(?:config|local/share|claude)\b")
+GUARD_NAMES = re.compile(r"agent-practices|settings(?:\.local)?\.json")
 
 
 def config_path():
@@ -92,7 +102,8 @@ def hit(text, entries):
 def guard_config(event):
     tool = event.get("tool_name") or ""
     data = event.get("tool_input") or {}
-    if tool == "Bash" and GUARD_PATHS.search(data.get("command") or ""):
+    command = (data.get("command") or "") if tool == "Bash" else ""
+    if GUARD_PATHS.search(command) or (GUARD_PARENTS.search(command) and GUARD_NAMES.search(command)):
         return "the command touches the guards' own config or hooks."
     if tool in EDIT_TOOLS:
         path = os.path.expanduser(str(data.get("file_path") or data.get("notebook_path") or ""))

@@ -11,7 +11,7 @@ page says what it is, why it exists and what evidence there is that it works.
 | [`core/AGENTS.md`](core/AGENTS.md) | The generic rules: generative UI, report order, verification first, reviews, cost and load balancing, guards are hooks, production hard rules, privacy |
 | [`overlays/example/`](overlays/example/AGENTS.md) | A fill-in template for one part of your setup (identity, production hosts, branches, where work runs, private names). Keep filled overlays private |
 | [`skills/`](skills) | `report-cards` (JSON report renderer and validator), `verify` (Evidence checker), `budget-pick` (account picker, config-driven), `practices-contribute` (add a practice page through the privacy gate) |
-| [`hooks/`](hooks) | `git_guard.py` (protected branches, no force-push, no merge, no `--admin`, no skipped hooks), `prod_guard.py` (asks before anything that names a production host, and before any change to the guards' own config; hosts in local untracked config) |
+| [`hooks/`](hooks) | `prod_guard.py` (asks before anything that names a production host, and before any change to the guards' own config; hosts in local untracked config). A branch guard (`git-guard`) ships in a later release, see [guards-are-hooks](practices/guards-are-hooks.md) |
 | [`review/`](review/README.md) | The review pipeline: fresh-context reviewers, an isolated second-model reviewer, a judge, rules after the judge, merge bars, and a reference script |
 | [`evals/`](evals/README.md) | The harness regression runner (coming; see the README) |
 | [`templates/`](templates) | Corrections ledger, PR Evidence section, feature map entry |
@@ -40,13 +40,11 @@ git clone https://github.com/<owner>/agent-practices.git && cd agent-practices
 - `--pre-commit yes` installs the privacy gate as a pre-commit hook in this checkout (for contributors).
 
 The hooks catch the usual mistakes early; they are not a security boundary. Protect your branches on the
-server too (a rule that requires a pull request, and agent tokens that cannot bypass it).
+server (a rule that requires a pull request, and agent tokens that cannot bypass it): that is the boundary.
 
 Then configure, all in untracked files:
 
 - `~/.config/agent-practices/prod-hosts`: your production hosts (see `hooks/prod-hosts.example`);
-- `~/.config/agent-practices/git-guard.json`: `{"protected_branches": ["main", "release/*"]}` (the default is
-  `main`, `master` and `release/*`);
 - `~/.config/agent-practices/budget.json`: your accounts (see `skills/budget-pick/budget.example.json`).
 
 ## Test

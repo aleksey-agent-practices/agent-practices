@@ -20,8 +20,8 @@
 
 ## Branches
 
-- Protected branches: `<main>`, `<release/*>`. Put the list in `~/.config/agent-practices/git-guard.json`
-  as `{"protected_branches": [...]}`.
+- Protected branches: `<main>`, `<release/*>`. Protect them on the server: a branch rule that requires a pull
+  request, and agent tokens that cannot bypass it.
 
 ## Where work runs
 

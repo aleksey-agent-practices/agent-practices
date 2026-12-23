@@ -63,7 +63,7 @@ class Install(unittest.TestCase):
             settings = json.load(f)
         commands = [h["command"] for e in settings["hooks"]["PreToolUse"] for h in e["hooks"]]
         self.assertIn("my-own-hook", commands)
-        self.assertEqual(sum("/agent-practices/hooks/" in c for c in commands), 2)
+        self.assertEqual(sum("/agent-practices/hooks/" in c for c in commands), 1)
         self.assertEqual(settings["model"], "x")
         backups = [f for f in os.listdir(os.path.join(self.home, ".claude")) if ".agent-practices-backup-" in f]
         self.assertEqual(len(backups), 1)
