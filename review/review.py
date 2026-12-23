@@ -85,8 +85,12 @@ def clean_env(extra=None):
 def empty_dir():
     d = Path(tempfile.mkdtemp(prefix="review-"))
     for parent in [d, *d.parents]:
-        for name in ("AGENTS.md", "CLAUDE.md", ".claude", ".codex", ".git"):
-            if (parent / name).exists() and parent != Path.home():
+        # The home folder may hold the CLIs' own login folders (.claude, .codex), never instructions or a repo:
+        # a CLI that walks up from its working folder would otherwise load them into a reviewer's context.
+        names = ("AGENTS.md", "CLAUDE.md", ".git") if parent == Path.home() else \
+            ("AGENTS.md", "CLAUDE.md", ".claude", ".codex", ".git")
+        for name in names:
+            if (parent / name).exists():
                 shutil.rmtree(d)
                 raise ReviewError(f"temp folder sits below {parent / name}; set TMPDIR to a clean folder")
     return d
@@ -282,9 +286,11 @@ def main(argv):
         args = ap.parse_args(argv)
     except SystemExit:
         return 4
-    cfg = json.loads(Path(args.config).read_text())
     try:
+        cfg = json.loads(Path(args.config).read_text())
         login = sh(["gh", "api", "user", "-q", ".login"]).strip()
+        if args.post and not cfg.get("login"):
+            raise ReviewError("--post needs the review account's login in the config (\"login\")")
         if cfg.get("login") and login != cfg["login"]:
             raise ReviewError(f"gh acts as {login}, not the review account {cfg['login']}")
         meta, bundle, cut = build_bundle(args.repo, args.pr)
@@ -312,8 +318,10 @@ def main(argv):
             now = json.loads(sh(["gh", "pr", "view", str(args.pr), "-R", args.repo, "--json", "headRefOid"]))
             if now["headRefOid"] != meta["headRefOid"]:
                 raise ReviewError("the PR moved during the review; nothing posted")
-            old = json.loads(sh(["gh", "api", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--paginate"]))
-            if any(f"sha={meta['headRefOid']}" in (r.get("body") or "") and r["user"]["login"] == login for r in old):
+            pages = sh(["gh", "api", f"repos/{args.repo}/pulls/{args.pr}/reviews", "--paginate",
+                        "--jq", ".[] | {login: .user.login, body: .body}"])
+            old = [json.loads(line) for line in pages.splitlines() if line.strip()]
+            if any(f"sha={meta['headRefOid']}" in (r.get("body") or "") and r["login"] == login for r in old):
                 print("review: this head already has a review from this account; nothing posted")
             else:
                 event = "REQUEST_CHANGES" if final == "block" and meta["author"]["login"] != login else "COMMENT"

@@ -18,8 +18,10 @@ output into a verdict that no single model can talk its way past. It never appro
 ## Isolation
 
 - **Fresh context.** Reviewers run as new processes, never as sub-agents of the author's session. They get the
-  bundle on stdin in an empty temp folder (no checkout, no `AGENTS.md`/`CLAUDE.md`/`.git` in any parent) and an
-  allowlisted environment: no tokens, no API keys, no `GH_*`.
+  bundle on stdin in an empty temp folder (no checkout, no `AGENTS.md`/`CLAUDE.md`/`.git` in any parent, the
+  home folder included; only the CLIs' own login folders may sit in the home folder) and an allowlisted
+  environment: no tokens, no API keys, no `GH_*`. `--setting-sources ""` keeps user and project settings and
+  memory files out; check a run's init event once on your CLI version, as the reference does.
 - **No tools.** Claude reviewers run with `--tools "" --strict-mcp-config --setting-sources ""
   --disable-slash-commands`. The run's own init event must list only `StructuredOutput` and no MCP servers; a
   tool call fails the reviewer.
@@ -68,10 +70,12 @@ python3 review/review.py OWNER/REPO 12 --config ~/.config/agent-practices/review
 python3 review/review.py OWNER/REPO 12 --config ~/.config/agent-practices/review.json --post     # one PR review
 ```
 
-Exit codes: `0` pass, `1` changes, `2` block, `3` could not produce or post, `4` bad usage. Files go to `--out`
+`--post` needs the review account's `login` in the config. Exit codes: `0` pass, `1` changes, `2` block, `3`
+could not produce or post (a bad config included), `4` bad usage. Files go to `--out`
 (a new temp folder by default): `bundle.md`, `result.json` (every review and the verdict), `review.md`.
 The charters in `charters/` are short starting points; replace them with your own.
 
-Tested in `tests/test_review.py` against fake `gh`, `claude` and `codex` CLIs (the rules, the isolation audits,
-never approving, one review per head). It is not yet tested here against the live CLIs; the CLIs' flags change
+Tested in `tests/test_review.py` against fake `gh`, `claude` and `codex` CLIs that behave like an unisolated
+run unless the isolation flags, the review home and a token-free environment are really passed (the rules, the
+isolation audits, never approving, one review per head). It is not yet tested here against the live CLIs; the CLIs' flags change
 between versions, so run it once on a throwaway PR and read `result.json` before you rely on it.

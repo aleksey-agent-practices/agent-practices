@@ -48,6 +48,35 @@ class GitGuard(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.decide(cmd), "deny")
 
+    def test_evasions_found_in_review_are_denied(self):
+        for cmd in ["gh -R owner/repo pr merge 3", "gh pr --repo o/r merge 3", "gh pr merge 3 --admin=true",
+                    "gh api -X PUT repos/o/r/pulls/3/merge", "gh api --method=PUT repos/o/r/pulls/3/merge",
+                    "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+                    "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {}) { x } }'",
+                    "env -i git push origin main", "env -u HOME FOO=1 git push origin main",
+                    "/usr/bin/env git push origin main", "sudo -u x git push origin main",
+                    "timeout 30 git push origin main", "nice -n 5 git push origin main",
+                    "xargs -n1 git push origin main", "bash -lc 'git push origin main'",
+                    "sh -ec 'git push origin main'", "bash --login -c 'git push origin main'",
+                    "git push origin 'refs/heads/*:refs/heads/*'", "git push origin '*:*'",
+                    "git push --forc origin feature", "git push --no-ver origin feature",
+                    "git commit --no-ver -m x", "git -c core.hooksPath=/dev/null commit -m x"]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decide(cmd), "deny")
+        subprocess.run(["git", "-C", self.repo, "checkout", "-q", "-B", "main"], check=True)
+        self.assertEqual(self.decide("git push origin @"), "deny")
+
+    def test_cd_changes_the_folder_of_an_implicit_push(self):
+        other = os.path.join(self.tmp.name, "other")
+        subprocess.run(["git", "init", "-q", "-b", "main", other], check=True)
+        self.assertEqual(self.decide(f"cd {other} && git push"), "deny")
+        self.assertEqual(self.decide("cd ../other && git push"), "deny")
+        self.assertEqual(self.decide("cd $SOMEWHERE && git push"), "ask")
+        self.assertIsNone(self.decide(f"cd {other} && git push origin feature"))
+
+    def test_alias_config_asks(self):
+        self.assertEqual(self.decide("git -c alias.x=push x origin main"), "ask")
+
     def test_allowed(self):
         for cmd in ["git push origin feature", "git push -u origin feature", "git push origin v1.0:refs/tags/v1.0",
                     "git status", "git push origin HEAD", "git push", "gh pr create --draft", "git commit -m main",
@@ -105,6 +134,20 @@ class ProdGuard(unittest.TestCase):
         with open(self.hosts, "a") as f:
             f.write("mode: deny\n")
         self.assertEqual(self.decide("Bash", {"command": "ping prod.example.com"}), "deny")
+
+    def test_inline_comment_after_mode(self):
+        with open(self.hosts, "a") as f:
+            f.write("mode: deny   # deny instead of asking\n")
+        self.assertEqual(self.decide("Bash", {"command": "ping prod.example.com"}), "deny")
+
+    def test_guard_config_is_protected_even_without_hosts(self):
+        env = {"PROD_GUARD_HOSTS": os.path.join(self.tmp.name, "missing"), "HOME": self.tmp.name}
+        for tool, data in [("Bash", {"command": "rm ~/.config/agent-practices/prod-hosts"}),
+                           ("Bash", {"command": "sed -i d ~/.claude/settings.json"}),
+                           ("Edit", {"file_path": os.path.join(self.tmp.name, ".claude", "settings.json")}),
+                           ("Write", {"file_path": "/x/.local/share/agent-practices/hooks/git_guard.py"})]:
+            with self.subTest(tool=tool, data=data):
+                self.assertEqual(self.decide(tool, data, env), "ask")
 
     def test_unrelated_passes(self):
         self.assertIsNone(self.decide("Bash", {"command": "ls -la"}))

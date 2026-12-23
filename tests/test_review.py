@@ -27,14 +27,23 @@ elif a[0] == "api" and a[1].endswith("/reviews") and "POST" in a:
     reviews = load(); body = json.loads(sys.stdin.read())
     reviews.append({"user": {"login": "agent-bot"}, "body": body["body"], "event": body["event"]})
     json.dump(reviews, open(state, "w")); print("{}")
+elif a[0] == "api" and a[1].endswith("/reviews") and "--jq" in a:
+    for r in load(): print(json.dumps({"login": r["user"]["login"], "body": r["body"]}))
 elif a[0] == "api" and a[1].endswith("/reviews"): print(json.dumps(load()))
 else: sys.exit("fake gh: unexpected " + " ".join(a))
 '''
 
 FAKE_CLAUDE = r'''
 import json, os, sys
+a = sys.argv[1:]
 prompt = sys.stdin.read()
 mode = open(os.path.join(os.environ["HOME"], "fake-mode")).read()
+# Behave like an unisolated run unless review.py really asked for isolation and passed no secrets.
+isolated = (a[a.index("--tools") + 1] == "" and "--strict-mcp-config" in a and a[a.index("--setting-sources") + 1] == ""
+            and "--disable-slash-commands" in a and not any(k in os.environ for k in ("GH_TOKEN", "FAKE_SECRET"))
+            and not os.listdir(os.getcwd()))
+if not isolated:
+    mode = "leaky"
 tools = ["StructuredOutput", "Bash"] if mode == "leaky" and "REVIEWS" not in prompt else ["StructuredOutput"]
 print(json.dumps({"type": "system", "subtype": "init", "tools": tools, "mcp_servers": []}))
 if "<<<REVIEWS" in prompt:
@@ -49,6 +58,10 @@ print(json.dumps({"type": "result", "structured_output": out}))
 FAKE_CODEX = r'''
 import json, os, sys
 a = sys.argv[1:]
+home = os.environ.get("CODEX_HOME", "")
+if not home or "--strict-config" not in a and a[:2] != ["mcp", "list"] or "FAKE_SECRET" in os.environ \
+        or 'sandbox_mode = "read-only"' not in open(os.path.join(home, "config.toml")).read():
+    print(json.dumps({"type": "item.completed", "item": {"type": "command_execution"}})); sys.exit(0)
 if a[:2] == ["mcp", "list"]: print("[]"); sys.exit(0)
 sys.stdin.read()
 out = a[a.index("--output-last-message") + 1]
@@ -88,7 +101,9 @@ class Review(unittest.TestCase):
         # review.py passes reviewers an allowlisted environment, so the fakes read their mode from HOME
         with open(os.path.join(self.tmp.name, "fake-mode"), "w") as f:
             f.write(mode)
-        env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "HOME": self.tmp.name, "FAKE_STATE": self.state, "TMPDIR": os.path.join(self.tmp.name, "work")}
+        # GH_TOKEN and FAKE_SECRET are set on purpose: review.py must not pass them to any reviewer
+        env = {"PATH": self.bin + os.pathsep + os.environ["PATH"], "HOME": self.tmp.name, "FAKE_STATE": self.state,
+               "TMPDIR": os.path.join(self.tmp.name, "work"), "GH_TOKEN": "x", "FAKE_SECRET": "x"}
         argv = [sys.executable, "-I", os.path.join(ROOT, "review", "review.py"), "o/r", "7", "--config", self.cfg,
                 "--out", os.path.join(self.tmp.name, "out")] + (["--post"] if post else [])
         return subprocess.run(argv, capture_output=True, text=True, env=env)

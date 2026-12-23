@@ -4,7 +4,8 @@
     python3 scripts/privacy-gate.py                 scan every file git tracks (and staged files)
     python3 scripts/privacy-gate.py PATH...         scan these files or folders
     python3 scripts/privacy-gate.py --staged        scan the staged version of staged files (pre-commit)
-    python3 scripts/privacy-gate.py --commits A..B  also scan the messages of the commits in A..B
+    python3 scripts/privacy-gate.py --commits A..B  also scan the messages and every added line of the commits
+                                                    in A..B (data added and removed again stays in history)
 
 It fails (exit 1) on:
   secret       tokens, API keys, private key blocks, password assignments
@@ -21,7 +22,8 @@ as Co-Authored-By use them, and they exist to be public. The deny list still app
 The deny list is read from the PRIVACY_DENYLIST environment variable (one entry per line) and from an
 untracked .privacy-denylist file at the repository root (or --denylist FILE). Lines starting with '#' are
 comments. An entry is literal text; an alphanumeric end of an entry must sit at a word boundary, so "abc"
-does not match "abcd", while "id_" matches "id_123". With no deny list at all the gate fails (exit 2),
+does not match "abcd", while "id_" matches "id_123". A '*' at either end drops that boundary: "abc*" matches
+"AbcClient" and "abc2", "*abc" matches "myabc". With no deny list at all the gate fails (exit 2),
 so a local run that skips the private words never looks like a full pass. --allow-missing-denylist runs
 the built-in rules alone and prints a visible notice instead (for CI before the deny-list secret exists;
 on GitHub Actions the notice is also an annotation). --no-denylist skips it silently (tests only).
@@ -51,11 +53,13 @@ SECRETS = [
 ]
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 IPV4 = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w.])")
-# Hostnames: labels ending in a common top-level domain. TLDs that are also file extensions (.md, .sh, .py,
-# .rs, .pl, .so) are left out on purpose, or every file name would count as a host.
+# Hostnames: labels ending in a common public or internal top-level domain. TLDs that are also common file
+# extensions or code words (.md, .sh, .py, .rs, .so, .js, .at, .in, .it, .me, .no, .be) are left out on
+# purpose, or every file name and method call would count as a host. IPv6 is not matched (a known gap).
 TLDS = ("com|net|org|io|app|dev|ai|co|uk|de|fr|ua|ru|us|eu|info|biz|xyz|cloud|tech|site|online|tv|cc|"
-        "pro|gov|edu|ca|au|nl|pl|ch|se|fi|cz|jp|cn|br|ly|gg")
-HOST = re.compile(r"(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:%s))(?![\w-])" % TLDS,
+        "pro|gov|edu|ca|au|nl|pl|ch|se|fi|cz|jp|cn|br|ly|gg|"
+        "local|internal|lan|corp|intranet|localdomain|home\\.arpa")
+HOST = re.compile(r"(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:%s))(?![\w(-])" % TLDS,
                   re.IGNORECASE)
 ID = re.compile(r"(?<![A-Za-z0-9])(?:thr|proj|host|sec|env|msg)_(?=[a-z]*[0-9])[a-z0-9]{8,16}(?![A-Za-z0-9_])")
 HOME = re.compile(r"(?:/home/|/Users/|[A-Za-z]:\\\\?Users\\\\?)(?!<)[A-Za-z0-9._-]+")
@@ -91,8 +95,12 @@ def load_denylist(args, root):
 def denylist_regex(entries):
     parts = []
     for entry in entries:
-        left = r"(?<![A-Za-z0-9])" if entry[0].isalnum() else ""
-        right = r"(?![A-Za-z0-9])" if entry[-1].isalnum() else ""
+        open_left, open_right = entry.startswith("*"), entry.endswith("*")
+        entry = entry.strip("*")
+        if not entry:
+            continue
+        left = r"(?<![A-Za-z0-9])" if entry[0].isalnum() and not open_left else ""
+        right = r"(?![A-Za-z0-9])" if entry[-1].isalnum() and not open_right else ""
         parts.append(left + re.escape(entry) + right)
     return re.compile("|".join(parts), re.IGNORECASE) if parts else None
 
@@ -121,7 +129,7 @@ def scan_text(name, text, deny, commit=False):
                 yield name, number, "ip", mask(m.group(0))
         for m in HOST.finditer(line):
             if not allowed_host(m.group(1)):
-                yield name, number, "host", m.group(1)
+                yield name, number, "host", mask(m.group(1))
         for m in ID.finditer(line):
             yield name, number, "id", mask(m.group(0))
         for m in HOME.finditer(line):
@@ -217,8 +225,19 @@ def main(argv):
     if args.commits:
         log = git(root, "log", "--format=%H%x00%B%x00", args.commits).split("\0")
         for sha, body in zip(log[0::2], log[1::2]):
+            sha = sha.strip()
             scanned += 1
-            findings += scan_text(f"commit {sha.strip()[:12]}", body, deny, commit=True)
+            findings += scan_text(f"commit {sha[:12]}", body, deny, commit=True)
+            diff = subprocess.run(["git", "-C", root, "show", "--format=", "--unified=0", "--no-color",
+                                   "--diff-filter=d", sha], capture_output=True).stdout.decode("utf-8", "replace")
+            path, added = "?", []
+            for line in diff.splitlines() + ["+++ end"]:
+                if line.startswith("+++ "):
+                    if added:
+                        findings += scan_text(f"commit {sha[:12]} {path} (added lines)", "\n".join(added), deny)
+                    path, added = line[4:].removeprefix("b/"), []
+                elif line.startswith("+") and path != "/dev/null":
+                    added.append(line[1:])
 
     for name, number, rule, shown in findings:
         where = f"{name}:{number}" if number else name

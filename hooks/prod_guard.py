@@ -8,14 +8,18 @@ mention asks.
 
 What counts as production is local and untracked: one literal per line (host name, IP, login alias, account
 name, web-root path, deploy script name) in ~/.config/agent-practices/prod-hosts, or the file named by
-$PROD_GUARD_HOSTS. Lines starting with '#' are comments. Matching is case-insensitive. A line "mode: deny"
-denies instead of asking.
+$PROD_GUARD_HOSTS. Lines starting with '#' are comments, and so is anything after " #" on a line. Matching is
+case-insensitive. A line "mode: deny" denies instead of asking.
+
+Guard config is protected too, hosts file or not: a Bash command, or a Write/Edit/MultiEdit/NotebookEdit,
+that names .config/agent-practices, .local/share/agent-practices or .claude/settings(.local).json asks first,
+so an agent cannot quietly delete the hosts list, edit git-guard.json or unhook the guards.
 
 Checked:
   Bash      the command, and the content of every existing file the command names (a script it runs),
             up to 2 MB each;
   browser   tools whose name mentions fetch, browser, navigate or playwright: every string in the input.
-With no hosts file the hook passes everything (and install.sh warns). It never allows on its own: normal
+With no hosts file the production check passes everything (and install.sh warns). It never allows on its own: normal
 permission rules still apply on top of it. Asks are appended to ~/.config/agent-practices/prod-guard.log.
 """
 import datetime
@@ -27,6 +31,8 @@ import sys
 
 MAX_BYTES = 2_000_000
 BROWSER_TOOL = re.compile(r"fetch|browser|navigate|playwright", re.IGNORECASE)
+EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+GUARD_PATHS = re.compile(r"\.config/agent-practices|\.local/share/agent-practices|\.claude/settings(?:\.local)?\.json")
 
 
 def config_path():
@@ -42,6 +48,7 @@ def load():
     mode = "ask"
     entries = []
     for ln in lines:
+        ln = re.split(r"\s+#", ln, 1)[0].strip()
         if not ln or ln.startswith("#"):
             continue
         if ln.lower().replace(" ", "") in ("mode:deny", "mode:ask"):
@@ -82,9 +89,23 @@ def hit(text, entries):
     return any(e in low for e in entries)
 
 
+def guard_config(event):
+    tool = event.get("tool_name") or ""
+    data = event.get("tool_input") or {}
+    if tool == "Bash" and GUARD_PATHS.search(data.get("command") or ""):
+        return "the command touches the guards' own config or hooks."
+    if tool in EDIT_TOOLS:
+        path = os.path.expanduser(str(data.get("file_path") or data.get("notebook_path") or ""))
+        if GUARD_PATHS.search(path):
+            return "the edit changes the guards' own config, hooks or Claude Code settings."
+    return None
+
+
 def check(event, entries):
     tool = event.get("tool_name") or ""
     data = event.get("tool_input") or {}
+    if not entries:
+        return None
     if tool == "Bash":
         command = data.get("command") or ""
         if hit(command, entries):
@@ -108,10 +129,11 @@ def main():
     try:
         event = json.load(sys.stdin)
     except ValueError:
-        event = {}
-    if not entries:
-        return 0
-    reason = check(event, entries) if event else "the hook input was not valid JSON."
+        event = None
+    if event is None:
+        reason = "the hook input was not valid JSON." if entries else None
+    else:
+        reason = guard_config(event) or check(event, entries)
     if not reason:
         return 0
     try:

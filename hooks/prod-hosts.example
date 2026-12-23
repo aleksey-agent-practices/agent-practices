@@ -1,6 +1,7 @@
 # Copy to ~/.config/agent-practices/prod-hosts (never commit the real one). One literal per line,
 # matched case-insensitively anywhere in a command, in a script it runs, or in a browser target.
-# mode: deny        <- uncomment to deny instead of asking
+# Uncomment the next line to deny instead of asking:
+# mode: deny
 prod.example.com
 prod-login-alias
 /var/www/example-site

@@ -1,6 +1,7 @@
 """install.sh into a scratch HOME, for both targets: dry run writes nothing, a real run writes the block, the
 skills and the hooks, a second run changes nothing, and text and hooks that are not ours are kept."""
 import json
+import shutil
 import os
 import subprocess
 import tempfile
@@ -104,6 +105,47 @@ class Install(unittest.TestCase):
         self.assertEqual(text.count("<!-- agent-practices:begin -->"), 1)
         self.assertNotIn("\nold\n", text)
         self.assertIn("after", text)
+
+    def test_pre_commit_hook_blocks_a_planted_commit(self):
+        # a throwaway clone, so the hook is never written into the checkout running the tests
+        clone = os.path.join(self.tmp.name, "clone")
+        subprocess.run(["git", "clone", "-q", "--no-hardlinks", ROOT, clone], check=True)
+        for rel in ("scripts/install.py", "scripts/privacy-gate.py", "install.sh", "core/AGENTS.md"):
+            shutil.copy(os.path.join(ROOT, rel), os.path.join(clone, rel))  # the working copy under test
+        env = {"HOME": self.home, "PATH": os.environ["PATH"]}
+        r = subprocess.run(["sh", os.path.join(clone, "install.sh"), "--target", "claude-code", "--no-hooks",
+                            "--pre-commit", "yes"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("pre-commit hook", r.stdout)
+        hook = os.path.join(clone, ".git", "hooks", "pre-commit")
+        self.assertTrue(os.access(hook, os.X_OK))
+        ident = {**env, "PRIVACY_DENYLIST": "zq" + "plantedword", "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                 "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+        with open(os.path.join(clone, "planted.md"), "w") as f:
+            f.write("ask " + "zq" + "plantedword\n")
+        subprocess.run(["git", "-C", clone, "add", "planted.md"], check=True)
+        r = subprocess.run(["git", "-C", clone, "commit", "-m", "planted"], capture_output=True, text=True, env=ident)
+        self.assertNotEqual(r.returncode, 0, "the pre-commit hook let a deny-list word through")
+        self.assertIn("planted.md:1: denylist", r.stdout + r.stderr)
+        with open(os.path.join(clone, "planted.md"), "w") as f:
+            f.write("clean\n")
+        subprocess.run(["git", "-C", clone, "add", "planted.md"], check=True)
+        r = subprocess.run(["git", "-C", clone, "commit", "-q", "-m", "clean"], capture_output=True, text=True, env=ident)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_overlays_are_never_read(self):
+        # a planted overlay must not reach any installed file
+        marker = "OVERLAY-" + "MARKER-7f3"
+        clone = os.path.join(self.tmp.name, "clone2")
+        shutil.copytree(ROOT, clone, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        with open(os.path.join(clone, "overlays", "example", "AGENTS.md"), "a") as f:
+            f.write(marker + "\n")
+        env = {"HOME": self.home, "PATH": os.environ["PATH"]}
+        r = subprocess.run(["sh", os.path.join(clone, "install.sh"), "--target", "claude-code"], capture_output=True,
+                           text=True, env=env, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for content in snapshot(self.home).values():
+            self.assertNotIn(marker.encode(), content)
 
     def test_bb_needs_data_dir(self):
         r = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--target", "bb"], capture_output=True,

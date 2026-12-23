@@ -5,7 +5,8 @@ Python standard library plus git and gh.
   contribute.py new --repo DIR --slug short-name --title "Title" [--source-url URL] [--licence MIT]
       writes DIR/practices/<slug>.md from the practice template (fails if it exists)
   contribute.py submit --repo DIR --slug short-name [--dry-run]
-      runs the privacy gate on the page, then: a branch practice/<slug>, one commit, a push of that branch,
+      runs the privacy gate on the page (and CHANGELOG.md and practices/README.md when changed), then: a branch
+      practice/<slug>, one commit of exactly those files, a push of that branch,
       and a draft pull request. --dry-run runs the gate and prints the git and gh commands instead.
 
 The gate needs a deny list (PRIVACY_DENYLIST or an untracked .privacy-denylist in DIR). A page that fails the
@@ -43,6 +44,9 @@ TEMPLATE = """# {title}
 """
 
 
+ALSO_COMMITTED = ("CHANGELOG.md", "practices/README.md")
+
+
 def page_path(repo, slug):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,60}", slug):
         sys.exit("contribute: --slug must be lower-case letters, digits and dashes")
@@ -74,15 +78,25 @@ def cmd_submit(a):
     with open(path, encoding="utf-8") as f:
         if "<!--" in f.read():
             sys.exit("contribute: the page still has template comments; fill in every section first")
+    rel = os.path.relpath(path, a.repo)
+    # The commit holds exactly the page plus the index and changelog lines SKILL.md asks for, and nothing that
+    # happened to be staged already: anything else staged stops the run.
+    staged = subprocess.run(["git", "-C", a.repo, "diff", "--cached", "--name-only"], capture_output=True,
+                            text=True, check=True).stdout.split()
+    extra = [p for p in ALSO_COMMITTED if os.path.isfile(os.path.join(a.repo, p)) and subprocess.run(
+        ["git", "-C", a.repo, "status", "--porcelain", "--", p], capture_output=True, text=True).stdout.strip()]
+    paths = [rel] + extra
+    other = [p for p in staged if p not in paths]
+    if other:
+        sys.exit(f"contribute: other files are already staged ({', '.join(other)}); unstage them first")
     gate = os.path.join(a.repo, "scripts", "privacy-gate.py")
-    result = subprocess.run([sys.executable, "-I", gate, path], cwd=a.repo)
+    result = subprocess.run([sys.executable, "-I", gate, *[os.path.join(a.repo, p) for p in paths]], cwd=a.repo)
     if result.returncode != 0:
         sys.exit("contribute: the privacy gate failed; nothing was committed")
     branch = f"practice/{a.slug}"
-    rel = os.path.relpath(path, a.repo)
     run(["git", "switch", "-c", branch], a.repo, a.dry_run)
-    run(["git", "add", "--", rel], a.repo, a.dry_run)
-    run(["git", "commit", "-m", f"practice: {a.slug}"], a.repo, a.dry_run)
+    run(["git", "add", "--", *paths], a.repo, a.dry_run)
+    run(["git", "commit", "-m", f"practice: {a.slug}", "--", *paths], a.repo, a.dry_run)
     run(["git", "push", "-u", "origin", branch], a.repo, a.dry_run)
     run(["gh", "pr", "create", "--draft", "--base", "main", "--head", branch, "--title", f"practice: {a.slug}",
          "--body", f"Adds `{rel}`.\n\n## Evidence\n\n- Privacy gate: passed locally on the page.\n"

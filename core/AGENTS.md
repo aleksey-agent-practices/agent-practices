@@ -67,7 +67,7 @@ wrapper script, or another account.
 
 ## Git and identity
 
-- No pushes to protected branches (`main`, `release/*` by default). Work on branches; a human merges.
+- No pushes to protected branches (`main`, `master`, `release/*` by default). Work on branches; a human merges.
 - Agents act on shared services only with the agent identity the overlay names, never with the owner's login,
   even when it is the only one that works: stop and report instead.
 

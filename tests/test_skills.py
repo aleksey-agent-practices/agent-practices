@@ -120,6 +120,19 @@ class Contribute(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("gh pr create --draft", r.stdout)
             self.assertNotIn("origin main", r.stdout)
+            # the changelog line is committed with the page, by pathspec
+            with open(os.path.join(repo, "CHANGELOG.md"), "w") as f:
+                f.write("- practice: small-prs\n")
+            r = run([sys.executable, "-I", tool, "submit", "--repo", repo, "--slug", "small-prs", "--dry-run"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("commit -m practice: small-prs -- practices/small-prs.md CHANGELOG.md", r.stdout)
+            # anything else already staged stops the run
+            with open(os.path.join(repo, "other.txt"), "w") as f:
+                f.write("x\n")
+            subprocess.run(["git", "-C", repo, "add", "other.txt"], check=True)
+            r = run([sys.executable, "-I", tool, "submit", "--repo", repo, "--slug", "small-prs", "--dry-run"], env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("other files are already staged (other.txt)", r.stderr)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")

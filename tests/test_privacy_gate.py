@@ -36,6 +36,21 @@ PLANTED = {
 }
 
 
+S = "secret:"
+RULE = {"github-token": S + "github-token", "fine-grained-token": S + "github-token", "aws-key": S + "aws-key",
+        "private-key": S + "private-key", "api-key": S + "api-key", "assignment": S + "assignment",
+        "email": "email", "ip": "ip", "host": "host", "home-path": "home-path", "mac-home": "home-path",
+        "id": "id", "denylist": "denylist", "slack": S + "slack-token", "google": S + "google-key",
+        "jwt": S + "jwt", "windows-home": "home-path", "internal-host": "host"}
+PLANTED.update({
+    "slack": "xo" + "xb-" + "1234567890-abcdef",
+    "google": "AI" + "za" + "B" * 35,
+    "jwt": "ey" + "J" + "a" * 12 + ".ey" + "J" + "b" * 12 + "." + "c" * 12,
+    "windows-home": "C:" + "\\Us" + "ers\\carol\\x",
+    "internal-host": "build01." + "co" + "rp." + "inter" + "nal",
+})
+
+
 class PlantedCases(unittest.TestCase):
     def test_each_planted_case_fails(self):
         with tempfile.TemporaryDirectory() as d:
@@ -46,7 +61,7 @@ class PlantedCases(unittest.TestCase):
                         f.write("clean line\n" + text + "\n")
                     r = gate(path, cwd=d)
                     self.assertEqual(r.returncode, 1, f"{name} passed the gate:\n{r.stdout}{r.stderr}")
-                    self.assertIn(f"{name}.txt:2", r.stdout)
+                    self.assertIn(f"{name}.txt:2: {RULE[name]}", r.stdout)
 
     def test_denylist_hit_does_not_print_the_word(self):
         with tempfile.TemporaryDirectory() as d:
@@ -73,6 +88,43 @@ class PlantedCases(unittest.TestCase):
             with open(path, "w") as f:
                 f.write("an id like zz_12345\n")
             self.assertEqual(gate(path, cwd=d, denylist_value="zz_").returncode, 1)  # prefix entry ending in _
+
+    def test_denylist_wildcards(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w") as f:
+                f.write(WORD + "Client\n")
+            self.assertEqual(gate(path, cwd=d).returncode, 0)
+            self.assertEqual(gate(path, cwd=d, denylist_value=WORD + "*").returncode, 1)
+
+    def test_method_calls_are_not_hosts(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.py")
+            with open(path, "w") as f:
+                f.write("x = threading" + ".local()\n")
+            self.assertEqual(gate(path, cwd=d).returncode, 0)
+
+    def test_data_added_then_removed_in_history_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                     "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            with open(os.path.join(d, "notes.md"), "w") as f:
+                f.write(PLANTED["email"] + "\n")
+            git("add", "notes.md")
+            git("commit", "-q", "-m", "add")
+            with open(os.path.join(d, "notes.md"), "w") as f:
+                f.write("clean\n")
+            git("commit", "-q", "-am", "remove")
+            r = gate(cwd=d)
+            self.assertEqual(r.returncode, 0, r.stdout)  # the tree is clean
+            r = gate("--commits", "HEAD~2..HEAD", cwd=d)
+            self.assertEqual(r.returncode, 1, r.stdout)  # the history is not
+            self.assertIn("notes.md (added lines):1: email", r.stdout)
 
     def test_denylist_from_untracked_file(self):
         with tempfile.TemporaryDirectory() as d:

@@ -15,13 +15,15 @@ and `github.com`, absolute home paths, and every word on the deny list.
 
 - **Use neutral names** in content: `agent-bot`, `example-org/example-app`, `prod.example.com`, `<OWNER>`.
 - **The deny list is never committed.** Locally, put your private words (company, product, people, logins,
-  hosts, id prefixes) one per line in `.privacy-denylist` at the repo root (it is git-ignored), or in the
+  hosts, id prefixes) one per line in `.privacy-denylist` at the repo root (an entry matches whole words; a
+  `*` at either end drops that boundary, so `acme*` also matches `AcmeClient`) (it is git-ignored), or in the
   `PRIVACY_DENYLIST` environment variable. Locally, without a deny list the gate fails on purpose. In CI the
   list comes from the `PRIVACY_DENYLIST` secret; while that secret is not set (and on fork PRs, which cannot
   read it), CI runs the built-in rules only and shows a warning that the deny list was skipped, so run the
   gate locally with your list before you push.
 - Run it before every push: `python3 scripts/privacy-gate.py`. With `--commits origin/main..HEAD` it also
-  checks your commit messages.
+  checks your commit messages and every line your commits add, so data you added and removed again (still in
+  the public history) is caught too.
 - Install it as a pre-commit hook: `./install.sh --target claude-code --pre-commit yes` (or add
   `python3 scripts/privacy-gate.py --staged` to your own hook).
 - A finding is fixed by removing the data, never by weakening the gate in the same PR.

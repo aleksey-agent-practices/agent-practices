@@ -12,26 +12,49 @@ jobs:
   privacy-gate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the change
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - name: Privacy gate (files and commit messages)
+          path: change
+          persist-credentials: false
+      # The gate that sees the deny-list secret is the base branch's copy, never the PR's own: a PR could
+      # otherwise change the script to print the list or to always pass. Only when the base has no gate yet
+      # (the first PR) does the PR's copy run, and the job says so.
+      - name: Check out the trusted gate (base branch)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Privacy gate (files, commit messages and every added line)
+        working-directory: change
         env:
           PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          gate=../trusted/scripts/privacy-gate.py
+          if [ ! -f "$gate" ]; then
+            gate=scripts/privacy-gate.py
+            echo "::notice title=privacy-gate::the base branch has no gate yet; running this change's own copy"
+          fi
           # Without the PRIVACY_DENYLIST secret (not set yet, or a fork PR) the built-in rules still run and the
-          # job prints a visible warning that the deny list was skipped; it does not fail for that alone.
-          range=""
-          if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA" 2>/dev/null; then range="--commits $BASE_SHA..HEAD"; fi
-          # shellcheck disable=SC2086
-          python3 -I scripts/privacy-gate.py --allow-missing-denylist $range
+          # job shows a warning that the deny list was skipped; it does not fail for that alone.
+          if [ -n "$BASE_SHA" ] && ! printf '%s' "$BASE_SHA" | grep -qE '^0+$' && git cat-file -e "$BASE_SHA" 2>/dev/null; then
+            range="$BASE_SHA..HEAD"
+          else
+            range="HEAD"   # a new branch or the first push: every commit reachable from HEAD
+          fi
+          python3 -I "$gate" --allow-missing-denylist --commits "$range"
 
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
       - name: Unit tests

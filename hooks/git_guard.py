@@ -3,16 +3,22 @@
 Python standard library only.
 
 Denied:
-  - pushing to a protected branch (explicit refspec, HEAD, or an implicit push from a protected branch);
-  - force-push and remote deletion (-f, --force*, --mirror, --delete, -d, a '+' or ':' refspec);
-  - skipping hooks (git commit/push --no-verify, git commit -n), which would skip the privacy gate;
-  - merging a pull request (gh pr merge) and any gh command with --admin (bypasses branch rules).
-Asked (a human approves): a push whose target cannot be worked out.
+  - pushing to a protected branch (explicit refspec, HEAD, a glob refspec, or an implicit push from a
+    protected branch);
+  - force-push and remote deletion (-f, --force*, --mirror, --delete, --prune, --all, -d, a '+' or ':'
+    refspec), including abbreviated long options such as --forc;
+  - skipping hooks (git commit/push --no-verify, git commit -n, git -c core.hooksPath=...);
+  - merging a pull request (gh pr merge, the REST merge endpoint, the GraphQL merge and auto-merge
+    mutations) and any gh command with --admin (it bypasses branch rules).
+Asked (a human approves): a push whose target cannot be worked out, and git -c alias.* (an alias can
+stand for any command).
 Everything else passes silently. A denial means: stop and ask the human. Never route around it.
 
 Protected branches: the "protected_branches" list in ~/.config/agent-practices/git-guard.json (or the file
 named by $GIT_GUARD_CONFIG), as shell globs. Default: main, master, release/*.
-Commands inside `bash -c '...'`, `sh -c`, `eval` and `$( )` are checked too.
+Commands inside `bash -c` (also -lc, -ec, ...), `sh -c`, `eval`, `$( )` and backticks are checked too,
+wrappers such as env, sudo, timeout, nice, nohup and xargs are unwrapped with their options, and a `cd`
+earlier in the same command changes the folder an implicit push is checked in.
 """
 import fnmatch
 import json
@@ -24,8 +30,26 @@ import sys
 
 DEFAULT_PROTECTED = ["main", "master", "release/*"]
 SEPARATORS = {";", "&&", "||", "|", "&", "\n", "(", ")", "|&"}
-SHELLS = {"bash", "sh", "zsh", "dash"}
-GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
+# wrapper -> options that take a value
+WRAPPERS = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "-D", "--chdir", "-T"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-c", "-n", "-p"},
+    "stdbuf": {"-i", "-o", "-e"},
+    "xargs": {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--max-args",
+              "--max-procs", "--max-chars", "--replace"},
+    "nohup": set(), "command": set(), "exec": set(), "time": set(), "doas": {"-u"}, "chronic": set(),
+}
+WRAPPER_POSITIONAL = {"timeout": 1}  # timeout DURATION cmd
+DANGEROUS_LONG = ("--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "--prune",
+                  "--all", "--no-verify")
+GH_VALUE_OPTS = {"-R", "--repo", "--hostname", "-X", "--method", "-f", "--raw-field", "-F", "--field", "-H",
+                 "--header", "-q", "--jq", "-t", "--template", "--input", "-p", "--preview", "--cache"}
+GRAPHQL_MERGE = re.compile(r"mergePullRequest|enablePullRequestAutoMerge|mergeBranch", re.IGNORECASE)
 
 
 def decision(kind, reason):
@@ -52,8 +76,44 @@ def protected(branch, patterns):
     return any(fnmatch.fnmatchcase(branch, p) for p in patterns)
 
 
+def unwrap(tokens):
+    """Strip leading VAR=value assignments and wrapper commands (with their options) from a command."""
+    changed = True
+    while tokens and changed:
+        changed = False
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            tokens, changed = tokens[1:], True
+        name = os.path.basename(tokens[0]) if tokens else ""
+        if name in WRAPPERS:
+            value_opts, i = WRAPPERS[name], 1
+            while i < len(tokens):
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) and name == "env":
+                    i += 1
+                elif t.startswith("-"):
+                    i += 2 if (t in value_opts and "=" not in t) else 1
+                else:
+                    break
+            i += WRAPPER_POSITIONAL.get(name, 0)
+            tokens, changed = tokens[i:], True
+    return tokens
+
+
+def shell_body(tokens):
+    """The -c string of a shell call (bash -c, -lc, -ec, --login -c ...), or None."""
+    for i, t in enumerate(tokens[1:], 1):
+        if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", t):
+            return tokens[i + 1] if i + 1 < len(tokens) else None
+        if not t.startswith("-"):
+            return None
+    return None
+
+
 def split_commands(command, depth=0):
-    """Token lists of every simple command in a shell string, including nested -c / eval / $( ) bodies."""
+    """Token lists of every simple command in a shell string, in order, with nested bodies after their parent."""
     if depth > 4:
         raise ValueError("nesting too deep")
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
@@ -71,18 +131,15 @@ def split_commands(command, depth=0):
         commands.append(current)
     out = []
     for tokens in commands:
-        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):  # FOO=bar git push
-            tokens = tokens[1:]
-        while tokens and tokens[0] in ("env", "command", "exec", "nohup", "time", "sudo", "xargs"):
-            tokens = tokens[1:]
+        tokens = unwrap(tokens)
         if not tokens:
             continue
         out.append(tokens)
         name = os.path.basename(tokens[0])
-        if name in SHELLS and "-c" in tokens[1:]:
-            i = tokens.index("-c")
-            if i + 1 < len(tokens):
-                out += split_commands(tokens[i + 1], depth + 1)
+        if name in SHELLS:
+            body = shell_body(tokens)
+            if body:
+                out += split_commands(body, depth + 1)
         if name == "eval":
             out += split_commands(" ".join(tokens[1:]), depth + 1)
     for body in re.findall(r"\$\(([^()]*)\)|`([^`]*)`", command):
@@ -93,19 +150,26 @@ def split_commands(command, depth=0):
 
 
 def git_subcommand(tokens):
+    """(subcommand, its args, -C folder, list of -c config values) of a git call."""
     if os.path.basename(tokens[0]) != "git":
-        return None, [], None
-    i, cwd = 1, None
+        return None, [], None, []
+    i, cwd, configs = 1, None, []
     while i < len(tokens) and tokens[i].startswith("-"):
-        if tokens[i] in GIT_VALUE_OPTS:
-            if tokens[i] == "-C" and i + 1 < len(tokens):
-                cwd = tokens[i + 1]
+        t = tokens[i]
+        if t in GIT_VALUE_OPTS:
+            value = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if t == "-C":
+                cwd = value
+            elif t in ("-c", "--config-env"):
+                configs.append(value)
             i += 2
         else:
+            if t.startswith("--config-env="):
+                configs.append(t.split("=", 1)[1])
             i += 1
     if i >= len(tokens):
-        return None, [], cwd
-    return tokens[i], tokens[i + 1:], cwd
+        return None, [], cwd, configs
+    return tokens[i], tokens[i + 1:], cwd, configs
 
 
 def current_branch(cwd):
@@ -117,10 +181,15 @@ def current_branch(cwd):
     return out.stdout.strip() or None
 
 
+def dangerous_long(option):
+    name = option.split("=", 1)[0]
+    if len(name) < 4:
+        return None
+    return next((d for d in DANGEROUS_LONG if d.startswith(name)), None)
+
+
 def check_push(args, cwd, patterns):
-    opts = [a for a in args if a.startswith("-")]
-    positional = []
-    skip = False
+    positional, skip = [], False
     for a in args:
         if skip:
             skip = False
@@ -130,15 +199,19 @@ def check_push(args, cwd, patterns):
             continue
         if not a.startswith("-"):
             positional.append(a)
-    for o in opts:
-        if o == "--no-verify":
-            return "deny", "push --no-verify skips the pre-push hooks."
-        if o.startswith("--force") or o in ("--mirror", "--delete", "--prune", "--all"):
-            return "deny", f"'{o}' can overwrite or delete remote branches."
-        if not o.startswith("--") and ("f" in o[1:] or "d" in o[1:]):
+    for o in (a for a in args if a.startswith("-")):
+        if o.startswith("--"):
+            hit = dangerous_long(o)
+            if hit == "--no-verify":
+                return "deny", "push --no-verify skips the pre-push hooks."
+            if hit:
+                return "deny", f"'{o}' ({hit}) can overwrite or delete remote branches."
+        elif "f" in o[1:] or "d" in o[1:]:
             return "deny", f"'{o}' is a force-push or a remote deletion."
     refspecs = positional[1:]
     if not refspecs:
+        if cwd is False:
+            return "ask", "the push runs after a cd to a folder that cannot be worked out."
         branch = current_branch(cwd)
         if branch is None:
             return "ask", "the push target is implicit and the current branch is unknown."
@@ -152,8 +225,10 @@ def check_push(args, cwd, patterns):
             return "deny", "a ':' refspec deletes a remote branch."
         src, _, dst = spec.partition(":")
         target = dst or src
-        if target == "HEAD":
-            target = current_branch(cwd)
+        if any(c in target for c in "*?["):
+            return "deny", f"the glob refspec '{spec}' can push protected branches."
+        if target in ("HEAD", "@"):
+            target = None if cwd is False else current_branch(cwd)
             if target is None:
                 return "ask", "the push target is HEAD and the current branch is unknown."
         if target.startswith("refs/") and not target.startswith("refs/heads/"):
@@ -163,23 +238,63 @@ def check_push(args, cwd, patterns):
     return None
 
 
-def check_tokens(tokens, hook_cwd, patterns):
+def check_gh(tokens):
+    if any(t == "--admin" or t.startswith("--admin=") for t in tokens):
+        return "deny", "--admin bypasses branch rules."
+    words, i, method, fields = [], 1, None, []
+    while i < len(tokens):
+        t = tokens[i]
+        if t in GH_VALUE_OPTS:
+            value = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if t in ("-X", "--method"):
+                method = value.upper()
+            if t in ("-f", "-F", "--field", "--raw-field"):
+                fields.append(value)
+            i += 2
+            continue
+        if t.startswith("-"):
+            name, _, value = t.partition("=")
+            if name in ("--method",) or re.fullmatch(r"-X\w+", t):
+                method = (value or t[2:]).upper()
+            if name in ("--field", "--raw-field") or re.fullmatch(r"-[fF].+", t):
+                fields.append(value or t[2:])
+            i += 1
+            continue
+        words.append(t)
+        i += 1
+    if words[:2] == ["pr", "merge"]:
+        return "deny", "agents never merge pull requests; the owner merges."
+    if words[:1] == ["api"] and len(words) > 1:
+        path = re.sub(r"^https?://[^/]+", "", words[1]).lstrip("/")
+        if re.search(r"/pulls/[^/]+/merge\b|/merges\b", path) and method in ("PUT", "POST"):
+            return "deny", "the REST merge endpoint merges a pull request; the owner merges."
+        if path.startswith("graphql") and GRAPHQL_MERGE.search(" ".join(fields)):
+            return "deny", "the GraphQL merge and auto-merge mutations merge a pull request; the owner merges."
+    return None
+
+
+def check_tokens(tokens, cwd, patterns):
     name = os.path.basename(tokens[0])
     if name == "gh":
-        words = [t for t in tokens[1:] if not t.startswith("-")]
-        if "--admin" in tokens:
-            return "deny", "--admin bypasses branch rules."
-        if words[:2] == ["pr", "merge"]:
-            return "deny", "agents never merge pull requests; the owner merges."
-        return None
-    sub, args, cwd = git_subcommand(tokens)
+        return check_gh(tokens)
+    sub, args, git_c, configs = git_subcommand(tokens)
+    for value in configs:
+        key = value.split("=", 1)[0].lower()
+        if key == "core.hookspath":
+            return "deny", "git -c core.hooksPath=... skips the configured hooks (the privacy gate among them)."
+        if key.startswith("alias."):
+            return "ask", "git -c alias.* can stand for any git command; it is not checked."
     if sub is None:
         return None
-    if cwd and hook_cwd and not os.path.isabs(cwd):
-        cwd = os.path.join(hook_cwd, cwd)
-    cwd = cwd or hook_cwd
-    if sub == "commit" and ("--no-verify" in args or any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in args)):
-        return "deny", "commit --no-verify skips the pre-commit hooks (the privacy gate among them)."
+    if git_c:
+        if cwd is False and not os.path.isabs(git_c):
+            cwd = False
+        else:
+            cwd = git_c if os.path.isabs(git_c) else os.path.join(cwd or ".", git_c)
+    if sub == "commit":
+        if any(dangerous_long(a) == "--no-verify" for a in args if a.startswith("--")) or \
+                any(re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a) for a in args):
+            return "deny", "commit --no-verify skips the pre-commit hooks (the privacy gate among them)."
     if sub == "push":
         return check_push(args, cwd, patterns)
     return None
@@ -196,9 +311,18 @@ def check(event):
     except ValueError as e:
         return "ask", f"the command could not be parsed ({e})."
     patterns = load_protected()
+    cwd = event.get("cwd")  # False once a cd goes somewhere this hook cannot follow
     worst = None
     for tokens in commands:
-        result = check_tokens(tokens, event.get("cwd"), patterns)
+        if os.path.basename(tokens[0]) in ("cd", "pushd"):
+            target = tokens[1] if len(tokens) > 1 else os.path.expanduser("~")
+            if cwd is False or "$" in target or target == "-":
+                cwd = False
+            else:
+                target = os.path.expanduser(target)
+                cwd = target if os.path.isabs(target) else os.path.join(cwd or ".", target)
+            continue
+        result = check_tokens(tokens, cwd, patterns)
         if result and result[0] == "deny":
             return result
         worst = worst or result
