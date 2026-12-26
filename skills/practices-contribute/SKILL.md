@@ -22,5 +22,6 @@ The agent-practices repo is public. Everything you add is published, so the priv
 5. Check, then submit:
    `python3 <skill>/contribute.py submit --repo <repo> --slug <short-name> --dry-run`, then without
    `--dry-run`. It refuses a page that still has template comments or fails the gate, and opens a **draft**
-   pull request from `practice/<slug>`. It never pushes to `main` and never merges: the maintainer does.
+   pull request from `practice/<slug>`, a branch started at `origin/main` that holds only that one commit (the
+   gate checks it again before the push). It never pushes to `main` and never merges: the maintainer does.
 6. Add a line to `CHANGELOG.md` under "Unreleased" in the same PR, and fill the PR's Evidence section.

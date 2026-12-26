@@ -61,6 +61,17 @@ class ProdGuard(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "ask")
 
+    def test_unreadable_hosts_file_asks(self):
+        bad = os.path.join(self.tmp.name, "bad-hosts")
+        with open(bad, "wb") as f:
+            f.write(b"prod.example.com\n\xff\xfe broken\n")  # not valid UTF-8
+        folder = os.path.join(self.tmp.name, "hosts-is-a-folder")
+        os.makedirs(folder)
+        for path in (bad, folder):
+            with self.subTest(path=path):
+                env = {"PROD_GUARD_HOSTS": path, "HOME": self.tmp.name}
+                self.assertEqual(self.decide("Bash", {"command": "ls -la"}, env), "ask")
+
     def test_inline_comment_after_mode(self):
         with open(self.hosts, "a") as f:
             f.write("mode: deny   # deny instead of asking\n")

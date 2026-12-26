@@ -127,7 +127,8 @@ class Contribute(unittest.TestCase):
             r = run([sys.executable, "-I", tool, "submit", "--repo", repo, "--slug", "small-prs", "--dry-run"], env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("gh pr create --draft", r.stdout)
-            self.assertNotIn("origin main", r.stdout)
+            self.assertIn("git switch -c practice/small-prs origin/main", r.stdout)
+            self.assertNotIn("push -u origin main", r.stdout)
             # the changelog line is committed with the page, by pathspec
             with open(os.path.join(repo, "CHANGELOG.md"), "w") as f:
                 f.write("- practice: small-prs\n")
@@ -141,6 +142,51 @@ class Contribute(unittest.TestCase):
             r = run([sys.executable, "-I", tool, "submit", "--repo", repo, "--slug", "small-prs", "--dry-run"], env=env)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("other files are already staged (other.txt)", r.stderr)
+
+    def test_submit_pushes_only_the_page_commit(self):
+        """A real submit against a local bare remote: an earlier, ungated local commit is not pushed."""
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                     "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com",
+                     "PRIVACY_DENYLIST": "zq" + "plantedword"}
+
+            def git(*a, cwd=None):
+                return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True,
+                                      env=ident).stdout.strip()
+            remote, repo = os.path.join(d, "remote.git"), os.path.join(d, "repo")
+            git("init", "-q", "--bare", "-b", "main", remote)
+            git("clone", "-q", remote, repo)
+            git("switch", "-q", "-c", "main", cwd=repo)
+            os.makedirs(os.path.join(repo, "scripts"))
+            shutil.copy(os.path.join(ROOT, "scripts", "privacy-gate.py"), os.path.join(repo, "scripts"))
+            git("add", ".", cwd=repo)
+            git("commit", "-q", "-m", "base", cwd=repo)
+            git("push", "-q", "origin", "main", cwd=repo)
+            git("switch", "-q", "-c", "work", cwd=repo)  # local work, never gated, never meant for the remote
+            with open(os.path.join(repo, "notes.md"), "w") as f:
+                f.write("call " + "someone" + "@" + "corp-mail" + ".io\n")
+            git("add", "notes.md", cwd=repo)
+            git("commit", "-q", "-m", "local notes", cwd=repo)
+            tool = os.path.join(SKILLS, "practices-contribute", "contribute.py")
+            run([sys.executable, "-I", tool, "new", "--repo", repo, "--slug", "small-prs", "--title", "Small PRs"])
+            page = os.path.join(repo, "practices", "small-prs.md")
+            import re
+            with open(page) as f:
+                text = re.sub(r"<!--.*?-->", "Filled in.", f.read(), flags=re.S)
+            with open(page, "w") as f:
+                f.write(text)
+            fake = os.path.join(d, "bin")
+            os.makedirs(fake)
+            with open(os.path.join(fake, "gh"), "w") as f:
+                f.write("#!/bin/sh\necho fake-gh \"$@\"\n")
+            os.chmod(os.path.join(fake, "gh"), 0o755)
+            env = {**ident, "PATH": fake + os.pathsep + os.environ["PATH"]}
+            r = run([sys.executable, "-I", tool, "submit", "--repo", repo, "--slug", "small-prs"], env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            pushed = git("log", "--format=%s", "main..practice/small-prs", cwd=remote)
+            self.assertEqual(pushed, "practice: small-prs")
+            files = git("ls-tree", "-r", "--name-only", "practice/small-prs", cwd=remote).split()
+            self.assertNotIn("notes.md", files)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")

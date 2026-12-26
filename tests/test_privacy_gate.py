@@ -145,6 +145,69 @@ class PlantedCases(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout)
             self.assertIn("notes.md (added lines):1: email", r.stdout)
 
+    def test_tracked_symlink_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
+            with open(os.path.join(outside, "runner.txt"), "w") as f:
+                f.write(PLANTED["email"] + "\n")
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            os.symlink(os.path.join(outside, "runner.txt"), os.path.join(d, "link.md"))
+            subprocess.run(["git", "-C", d, "add", "link.md"], check=True)
+            r = gate(cwd=d, denylist_value=WORD)
+            # the link's own text (a temp path) is scanned; the file it points to is never read
+            self.assertNotIn("email", r.stdout)
+            self.assertIn("1 item(s) scanned", r.stdout)
+
+    def test_binary_files_are_scanned_not_skipped(self):
+        cases = {
+            "nul.bin": b"\x00\x01" + PLANTED["email"].encode() + b"\x00",
+            "utf16.txt": "﻿".encode("utf-16-le") + ("clean\n" + PLANTED["email"]).encode("utf-16-le"),
+            "utf16-nobom.bin": b"\x00\x00" + PLANTED["email"].encode("utf-16-le"),
+            "deny.bin": b"\x00" + PLANTED["denylist"].encode() + b"\x00",
+        }
+        for name, data in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, name)
+                with open(path, "wb") as f:
+                    f.write(data)
+                r = gate(path, cwd=d)
+                self.assertEqual(r.returncode, 1, f"{name} passed:\n{r.stdout}")
+                self.assertIn("1 binary scanned as text runs", r.stdout)
+
+    def test_binary_added_in_history_is_scanned(self):
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                     "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            with open(os.path.join(d, "blob.bin"), "wb") as f:
+                f.write(b"\x00\x01" + PLANTED["email"].encode("utf-16-le") + b"\x00")
+            git("add", "blob.bin")
+            git("commit", "-q", "-m", "add")
+            os.remove(os.path.join(d, "blob.bin"))
+            git("commit", "-q", "-am", "remove")
+            r = gate("--commits", "HEAD~2..HEAD", cwd=d)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("blob.bin (added lines)", r.stdout)
+
+    def test_unreadable_file_fails_closed(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads everything")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "locked.md")
+            with open(path, "w") as f:
+                f.write("clean\n")
+            os.chmod(path, 0)
+            try:
+                subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+                r = gate(cwd=d)
+            finally:
+                os.chmod(path, 0o600)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("locked.md: unscanned: unreadable", r.stdout)
+
     def test_denylist_from_untracked_file(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, ".privacy-denylist"), "w") as f:

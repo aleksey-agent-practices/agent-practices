@@ -29,6 +29,9 @@ jobs:
           range="HEAD"
           if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
           python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
+      - name: Fork notice
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: echo "::notice title=privacy-gate::The deny list does not run on pull requests from forks. A maintainer runs the gate with it locally before merging."
 
   # Pushes to main (merged, reviewed code): the full gate with the deny list. The secret lives in the
   # "privacy-gate" environment, limited to the main branch.
@@ -57,10 +60,11 @@ jobs:
   # request cannot change it; the gate is the base branch's copy; the pull request's files are only read as
   # data, never run. The secret lives in the "privacy-gate" environment, limited to the main branch, so a
   # workflow on any other branch cannot use it. Until the base branch has this job, it does not run.
-  # On a pull request from a fork the log is readable by an untrusted author, so deny-list hits show as a
-  # count only: file:line would let them probe for the private words one guess at a time.
+  # Never on a pull request from a fork: its author controls the input and reads the result, and even a hit
+  # count or a pass/fail lets them test guesses for the private words. For forks a maintainer runs the gate
+  # with the deny list locally before merging (CONTRIBUTING.md); privacy-gate-main checks main after a merge.
   privacy-gate-denylist:
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     environment: privacy-gate
     steps:
@@ -83,14 +87,11 @@ jobs:
         env:
           PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          hide=""
-          if [ "$FROM_FORK" != "false" ]; then hide="--hide-denylist-locations"; fi
           git fetch -q --no-tags "${{ github.event.pull_request.base.repo.clone_url }}" "$BASE_SHA" || true
           range="HEAD"
           if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
-          python3 -I ../trusted/scripts/privacy-gate.py --allow-missing-denylist $hide --commits "$range"
+          python3 -I ../trusted/scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
 
   tests:
     if: github.event_name != 'pull_request_target'

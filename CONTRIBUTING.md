@@ -20,8 +20,10 @@ and `github.com`, absolute home paths, and every word on the deny list.
   `PRIVACY_DENYLIST` environment variable. Locally, without a deny list the gate fails on purpose. In CI the
   list comes from the `PRIVACY_DENYLIST` secret in a GitHub environment named `privacy-gate` whose deployment
   branches are limited to `main`. Pull requests get the deny list only through the `privacy-gate-denylist`
-  job, which runs the base branch's workflow and gate and reads the change as data (on a pull request from a
-  fork it prints only the number of deny-list hits, not where they are); the `privacy-gate` job on a pull
+  job, which runs the base branch's workflow and gate and reads the change as data. It never runs on a pull request from a fork,
+  because its author could use the result to test guesses for the private words; before merging a fork's pull
+  request, a maintainer checks it out and runs `python3 scripts/privacy-gate.py --commits origin/main..HEAD`
+  with the deny list locally. The `privacy-gate` job on a pull
   request has no secret. Pushes to `main` run `privacy-gate-main` in the same environment. While the secret is not set, CI runs the built-in rules only and shows a
   warning that the deny list was skipped, so run the gate locally with your list before you push.
 - Run it before every push: `python3 scripts/privacy-gate.py`. With `--commits origin/main..HEAD` it also

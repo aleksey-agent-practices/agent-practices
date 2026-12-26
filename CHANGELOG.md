@@ -15,10 +15,20 @@
   rules and warns that the deny list was skipped), and `install.sh --target claude-code|bb`.
 - `evals/`: placeholder README for the harness regression runner.
 
-### Changed (review rounds 1-4)
+### Security (after the seed review)
 
+- privacy gate: never follows a tracked symlink (the link text is scanned); binary files are scanned as text
+  runs (UTF-16 decoded) instead of skipped, also in `--commits`; a file it cannot read, or one over 20 MB, fails.
+- CI: the deny-list job no longer runs on pull requests from forks (a hit count or pass/fail would let the
+  author test guesses); a maintainer runs the gate locally before merging one, and a notice says so.
+- prod-guard: a hosts file that exists but cannot be read or decoded makes every call ask (it crashed and let
+  the call through before).
+- practices-contribute: the branch starts at `origin/main`, and the gate checks the one commit to be pushed,
+  so earlier local commits are never published with it.
 - install.sh: `--target bb` needs an explicit `--data-dir` (no longer read from `$BB_DATA_DIR`) and prints every
   target path before writing; the side effect that prompted it is in `docs/corrections.md`.
+
+### Changed (review rounds 1-4)
 
 - git-guard is not part of this release: three review rounds each found new shell forms that got past a
   text-parsing hook. It ships later as an early-warning layer; server-side branch rules are the boundary

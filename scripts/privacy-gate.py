@@ -30,6 +30,9 @@ on GitHub Actions the notice is also an annotation). --no-denylist skips it sile
 
 Deny-list hits never print the matched entry or the line, only file:line and the rule, so CI logs do not
 publish the private words the list exists to hide. Other rules print the matched text with its middle masked.
+Nothing is skipped silently. A symlink is never followed (its target text, which is what git stores, is
+scanned). Binary data is scanned too: UTF-16 text is decoded, otherwise every run of printable text is checked;
+--commits diffs binary files as text. A file that cannot be read, or is larger than 20 MB, is a finding.
 --hide-denylist-locations prints only the number of deny-list hits, not where they are, for runs whose log
 an untrusted author can read (a pull request from a fork): file:line would let them probe for the words.
 Exit codes: 0 clean, 1 findings, 2 bad usage or no deny list.
@@ -37,6 +40,7 @@ Exit codes: 0 clean, 1 findings, 2 bad usage or no deny list.
 import argparse
 import os
 import re
+import stat
 import subprocess
 import sys
 
@@ -65,7 +69,9 @@ HOST = re.compile(r"(?<![\w@.-])((?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])
                   re.IGNORECASE)
 ID = re.compile(r"(?<![A-Za-z0-9])(?:thr|proj|host|sec|env|msg)_(?=[a-z]*[0-9])[a-z0-9]{8,16}(?![A-Za-z0-9_])")
 HOME = re.compile(r"(?:/home/|/Users/|[A-Za-z]:\\\\?Users\\\\?)(?!<)[A-Za-z0-9._-]+")
-BINARY_SNIFF = 8192
+MAX_FILE = 20_000_000
+TEXT_RUN = re.compile(rb"[\t\x20-\x7e]{4,}")
+UTF16_RUN = re.compile(rb"(?:[\t\x20-\x7e]\x00){4,}|(?:\x00[\t\x20-\x7e]){4,}")
 # In commit messages only: no-reply addresses (Co-Authored-By trailers) exist to be public.
 NOREPLY = re.compile(r"^(?:noreply@[A-Za-z0-9.-]+|[A-Za-z0-9._%+-]+@users\.noreply\.github\.com)$", re.IGNORECASE)
 
@@ -149,15 +155,36 @@ def repo_root():
         return os.getcwd()
 
 
+def to_text(data):
+    """Text to scan, and whether it was binary. Binary data is never skipped: UTF-16 text is decoded, and
+    otherwise every run of printable ASCII (single-byte or UTF-16) is scanned, one run per line."""
+    if b"\0" not in data:
+        return data.decode("utf-8", errors="replace"), False
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace"), True
+    runs = [m.group(0).decode("ascii") for m in TEXT_RUN.finditer(data)]
+    runs += [m.group(0).replace(b"\0", b"").decode("ascii") for m in UTF16_RUN.finditer(data)]
+    return "\n".join(runs), True
+
+
 def read(path):
+    """(text, binary, problem). A symlink is never followed: its target text is what git stores and what is
+    scanned. Special files are ignored; a file that cannot be read or is too large is a problem (the gate fails
+    closed rather than skip it)."""
     try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return os.readlink(path), False, None
+        if not stat.S_ISREG(st.st_mode):
+            return None, False, None
+        if st.st_size > MAX_FILE:
+            return None, False, f"larger than {MAX_FILE} bytes, not scanned"
         with open(path, "rb") as f:
-            data = f.read()
+            data = f.read(MAX_FILE + 1)
     except OSError as e:
-        return None, str(e)
-    if b"\0" in data[:BINARY_SNIFF]:
-        return None, "binary"
-    return data.decode("utf-8", errors="replace"), None
+        return None, False, f"unreadable ({e.strerror or e})"
+    text, binary = to_text(data)
+    return text, binary, None
 
 
 def files_under(paths):
@@ -200,16 +227,15 @@ def main(argv):
         return 2
     deny = denylist_regex(entries)
 
-    findings, scanned, skipped = [], 0, []
+    findings, scanned, binaries = [], 0, 0
     if args.staged:
         names = [n for n in git(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").split("\0") if n]
         for n in names:
             blob = subprocess.run(["git", "-C", root, "show", f":{n}"], capture_output=True).stdout
-            if b"\0" in blob[:BINARY_SNIFF]:
-                skipped.append(n)
-                continue
+            text, binary = to_text(blob)
             scanned += 1
-            findings += scan_text(n, blob.decode("utf-8", errors="replace"), deny)
+            binaries += binary
+            findings += scan_text(n, text, deny)
     else:
         if args.paths:
             targets = list(files_under(args.paths))
@@ -218,13 +244,16 @@ def main(argv):
             targets = [os.path.join(root, n) for n in tracked if n]
         for path in targets:
             rel = os.path.relpath(path, root)
-            if rel == ".privacy-denylist" or not os.path.isfile(path):
+            if rel == ".privacy-denylist" or not os.path.lexists(path):
                 continue
-            text, why = read(path)
+            text, binary, problem = read(path)
+            if problem:
+                findings.append((rel, 0, f"unscanned: {problem}", None))
+                continue
             if text is None:
-                skipped.append(rel)
                 continue
             scanned += 1
+            binaries += binary
             findings += scan_text(rel, text, deny)
     if args.commits:
         log = git(root, "log", "--format=%H%x00%B%x00", args.commits).split("\0")
@@ -232,25 +261,27 @@ def main(argv):
             sha = sha.strip()
             scanned += 1
             findings += scan_text(f"commit {sha[:12]}", body, deny, commit=True)
-            diff = subprocess.run(["git", "-C", root, "show", "--format=", "--unified=0", "--no-color",
-                                   "--diff-filter=d", sha], capture_output=True).stdout.decode("utf-8", "replace")
+            # --text: binary files are diffed as text too, so their added bytes are scanned, not "Binary files differ".
+            diff = subprocess.run(["git", "-C", root, "show", "--format=", "--unified=0", "--no-color", "--text",
+                                   "--diff-filter=d", sha], capture_output=True).stdout
             # A file starts at "diff --git"; its "+++" header comes before the first "@@" hunk. Inside a hunk
             # every line starting with "+" is added content, even one that itself starts with "++ ".
             path, added, in_hunk = "?", [], False
 
             def flush():
                 if added:
-                    findings.extend(scan_text(f"commit {sha[:12]} {path} (added lines)", "\n".join(added), deny))
-            for line in diff.splitlines():
-                if line.startswith("diff --git "):
+                    text, _ = to_text(b"\n".join(added))
+                    findings.extend(scan_text(f"commit {sha[:12]} {path} (added lines)", text, deny))
+            for line in diff.split(b"\n"):
+                if line.startswith(b"diff --git "):
                     flush()
-                    path, added, in_hunk = line.rsplit(" b/", 1)[-1], [], False
-                elif not in_hunk and line.startswith("+++ "):
-                    target = line[4:]
+                    path, added, in_hunk = line.rsplit(b" b/", 1)[-1].decode("utf-8", "replace"), [], False
+                elif not in_hunk and line.startswith(b"+++ "):
+                    target = line[4:].decode("utf-8", "replace")
                     path = target.removeprefix("b/") if target != "/dev/null" else path
-                elif line.startswith("@@"):
+                elif line.startswith(b"@@"):
                     in_hunk = True
-                elif in_hunk and line.startswith("+"):
+                elif in_hunk and line.startswith(b"+"):
                     added.append(line[1:])
             flush()
 
@@ -261,7 +292,7 @@ def main(argv):
             continue
         where = f"{name}:{number}" if number else name
         print(f"privacy-gate: {where}: {rule}" + (f" ({shown})" if shown else ""))
-    summary = (f"{scanned} item(s) scanned, {len(skipped)} binary or unreadable skipped, "
+    summary = (f"{scanned} item(s) scanned, {binaries} binary scanned as text runs, "
                f"deny list: {len(entries)} entr{'y' if len(entries) == 1 else 'ies'} from "
                f"{' + '.join(sources) or 'nowhere'}" + (" (SKIPPED)" if skipped_note else ""))
     if hidden:
