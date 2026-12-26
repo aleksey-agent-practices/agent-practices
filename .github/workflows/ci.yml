@@ -1,0 +1,110 @@
+name: ci
+
+on:
+  pull_request:
+  pull_request_target:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Built-in rules on every pull request, from the change's own copy, with no secret at all: a pull request
+  # can rewrite this file, so nothing secret may be reachable from a pull_request run.
+  privacy-gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Privacy gate (files, commit messages and every added line)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Without a deny list the built-in rules still run and the job shows a warning that the deny
+          # list was skipped; it does not fail for that alone.
+          range="HEAD"
+          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
+          python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
+
+  # Pushes to main (merged, reviewed code): the full gate with the deny list. The secret lives in the
+  # "privacy-gate" environment, limited to the main branch.
+  privacy-gate-main:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: privacy-gate
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Privacy gate with the deny list
+        env:
+          PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
+          BASE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && ! printf '%s' "$BASE_SHA" | grep -qE '^0+$' && git cat-file -e "$BASE_SHA" 2>/dev/null; then
+            range="$BASE_SHA..HEAD"
+          else
+            range="HEAD"   # a new branch or the first push: every commit reachable from HEAD
+          fi
+          python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
+
+  # The deny list on pull requests. pull_request_target runs THIS file as it is on the base branch, so a pull
+  # request cannot change it; the gate is the base branch's copy; the pull request's files are only read as
+  # data, never run. The secret lives in the "privacy-gate" environment, limited to the main branch, so a
+  # workflow on any other branch cannot use it. Until the base branch has this job, it does not run.
+  # On a pull request from a fork the log is readable by an untrusted author, so deny-list hits show as a
+  # count only: file:line would let them probe for the private words one guess at a time.
+  privacy-gate-denylist:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    environment: privacy-gate
+    steps:
+      - name: Check out the trusted gate (base branch)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Check out the change as data
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          fetch-depth: 0
+          path: change
+          persist-credentials: false
+      - name: Privacy gate with the deny list
+        working-directory: change
+        env:
+          PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          hide=""
+          if [ "$FROM_FORK" != "false" ]; then hide="--hide-denylist-locations"; fi
+          git fetch -q --no-tags "${{ github.event.pull_request.base.repo.clone_url }}" "$BASE_SHA" || true
+          range="HEAD"
+          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
+          python3 -I ../trusted/scripts/privacy-gate.py --allow-missing-denylist $hide --commits "$range"
+
+  tests:
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Shellcheck
+        run: shellcheck install.sh
+      - name: Report-card examples
+        run: for f in skills/report-cards/examples/*.json; do node skills/report-cards/card.mjs check "$f"; done

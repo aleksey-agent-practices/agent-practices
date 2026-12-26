@@ -1,0 +1,7 @@
+{"v":1,"title":"PR review card · example data","source":"review judge",
+"blocks":[
+{"type":"verdict","status":"ok","label":"SAFE TO MERGE","text":"Retry fix is small, tested, and low risk.","counts":[{"label":"file to read","n":1,"status":"block"},{"label":"min to review","n":2,"status":"info"}]},
+{"type":"checklist","title":"Needs me","items":[]},
+{"type":"pr_review","repo":"example-org/example-app","number":42,"title":"Offline edits retry instead of being lost","verdict":"safe","risk":"low","risk_why":"lib/sync only, 46 lines, no auth, payments or migrations","check":"lib/sync/retry.dart:88 — back-off cap is 30 s; acceptable on mobile data?","changed":["Offline edits are queued and retried","Retry banner copy updated"],"verified":["Unit tests 214/214 pass","Analyzer: 0 warnings","Codex cross-review: 0 open findings"],"not_verified":["Real-device airplane-mode test (needs the Mac host)"],"files":{"read":[{"path":"lib/sync/retry.dart","lines":"+46"}],"skim":[{"path":"test/sync/retry_test.dart","lines":"+120"},{"path":"lib/l10n/app_en.arb","lines":"+2"}],"skip":[{"path":"test/goldens/*.png ×6"},{"path":"pubspec.lock"}]}},
+{"type":"diff","files":[{"path":"lib/sync/retry.dart","add":46,"del":3,"kind":"read"},{"path":"test/sync/retry_test.dart","add":120,"del":0,"kind":"skim"},{"path":"lib/l10n/app_en.arb","add":2,"del":1,"kind":"skim"},{"path":"pubspec.lock","add":4,"del":4,"kind":"skip"}]}
+]}

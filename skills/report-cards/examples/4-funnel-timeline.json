@@ -1,0 +1,13 @@
+{"v":1,"title":"Factory run · example data","source":"factory runner",
+"blocks":[
+{"type":"verdict","status":"wait","label":"IN PROGRESS","text":"9 tickets moving; 2 stuck at review for over a day.","counts":[{"label":"merged","n":3,"status":"ok"},{"label":"stuck","n":2,"status":"wait"}]},
+{"type":"checklist","title":"Needs me","items":[]},
+{"type":"funnel","title":"Ticket stages","stages":[
+ {"label":"Spec","n":9,"status":"ok"},{"label":"Plan","n":8,"status":"ok"},{"label":"Implement","n":6,"status":"ok"},
+ {"label":"Review","n":5,"stuck":2,"status":"wait","note":"oldest 26 h"},{"label":"Judge","n":3,"status":"ok"},{"label":"Merged","n":3,"status":"ok"}]},
+{"type":"timeline","title":"Overnight","events":[
+ {"at":"00:12","text":"Runner picked up 4 tickets on build server","status":"info"},
+ {"at":"02:40","text":"Two PRs auto-merged (low risk)","status":"ok"},
+ {"at":"04:05","text":"Simulator test queued for the Mac (asleep)","status":"block"},
+ {"at":"06:55","text":"Digest written to thread storage","status":"ok"}]}
+]}

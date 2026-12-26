@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy to ~/.config/agent-practices/budget.json (untracked) and fill in your own accounts. Labels must match the labels your usage source prints.",
+  "timezone": "UTC",
+  "cap": 96,
+  "margin": 2,
+  "five_hour_cap": 0.9,
+  "review_kinds": ["claude"],
+  "orchestrator_account": "personal-claude",
+  "orchestrate_cap": 98,
+  "usage_command": "bb pool account list --json",
+  "accounts": [
+    {"label": "personal-claude", "provider": "claude-personal", "kind": "claude", "reserve_per_working_day": 0},
+    {"label": "work-claude", "provider": "claude-work", "kind": "claude", "reserve_per_working_day": 8, "last_resort": true},
+    {"label": "codex", "provider": "codex", "kind": "codex", "reserve_per_working_day": 2}
+  ]
+}
