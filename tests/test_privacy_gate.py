@@ -199,6 +199,7 @@ class PlantedCases(unittest.TestCase):
             "deflated zip": zbuf.getvalue(),
             "gzip": gzip.compress(WORD.encode()),
             "pdf flate": b"%PDF-1.4\n1 0 obj << /Filter /FlateDecode >> stream\n" + zlib.compress(WORD.encode()),
+            "pdf stream without a filter key": b"%PDF-1.4\n\x00stream\n" + zlib.compress(WORD.encode()) + b"\nendstream\n",
         }
         for name, data in cases.items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as d:

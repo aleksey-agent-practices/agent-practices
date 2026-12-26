@@ -33,8 +33,8 @@ Deny-list hits never print the matched entry or the line, only file:line and the
 publish the private words the list exists to hide. Other rules print the matched text with its middle masked.
 Nothing is skipped silently. A symlink is never followed (its target text, which is what git stores, is
 scanned). Binary data is decoded as UTF-8 and UTF-16 and scanned, with deny-list matches needing no word
-boundary. Compressed content and archives (zip, gzip, bzip2, xz, 7z, zstd, rar, PDFs with compressed streams,
-PNGs with compressed text) cannot be scanned and fail. So does a file that cannot be read or is over 20 MB.
+boundary. Compressed content and archives (zip, gzip, bzip2, xz, 7z, zstd, rar, any PDF, PNGs with
+compressed text) cannot be scanned and fail. So does a file that cannot be read or is over 20 MB.
 --commits also scans each commit's author and committer name and email, and the full content of binary files.
 --hide-denylist-locations prints only the number of deny-list hits, not where they are, for runs whose log
 an untrusted author can read (a pull request from a fork): file:line would let them probe for the words.
@@ -170,8 +170,8 @@ def container(data):
             return kind
     if b"\0" in data and b"PK\x03\x04" in data:
         return "embedded zip"
-    if b"%PDF-" in data[:1024] and b"/Filter" in data:
-        return "PDF with compressed streams"
+    if b"%PDF-" in data[:1024]:
+        return "PDF (its streams may be compressed)"
     if data.startswith(b"\x89PNG") and (b"zTXt" in data or b"iTXt" in data):
         return "PNG with compressed text"
     return None

@@ -18,7 +18,7 @@
 ### Security (after the seed review)
 
 - privacy gate: never follows a tracked symlink (the link text is scanned); binary data is decoded as UTF-8 and
-  UTF-16 and scanned, deny-list words need no word boundary there; compressed content and archives fail; a file
+  UTF-16 and scanned, deny-list words need no word boundary there; compressed content, archives and PDFs fail; a file
   it cannot reach or read, or one over 20 MB, fails; failed git reads fail; `--commits` also scans author and
   committer names and emails, and binary files in full.
 - CI: the deny-list job no longer runs on pull requests from forks (a hit count or pass/fail would let the
