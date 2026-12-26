@@ -97,16 +97,16 @@ def cmd_submit(a):
     # gated) rides along; before the push the gate checks exactly the commits the push publishes.
     branch = f"practice/{a.slug}"
     run(["git", "fetch", "origin", "main"], a.repo, a.dry_run)
-    run(["git", "switch", "-c", branch, "origin/main"], a.repo, a.dry_run)
+    run(["git", "switch", "-c", branch, "refs/remotes/origin/main"], a.repo, a.dry_run)
     run(["git", "add", "--", *paths], a.repo, a.dry_run)
     run(["git", "commit", "-m", f"practice: {a.slug}", "--", *paths], a.repo, a.dry_run)
     print(f"$ privacy-gate --commits origin/main..{branch}")
     if not a.dry_run:
-        ahead = subprocess.run(["git", "-C", a.repo, "rev-list", "--count", "origin/main..HEAD"],
+        ahead = subprocess.run(["git", "-C", a.repo, "rev-list", "--count", "refs/remotes/origin/main..HEAD"],
                                capture_output=True, text=True, check=True).stdout.strip()
         if ahead != "1":
             sys.exit(f"contribute: {branch} is {ahead} commits ahead of origin/main, expected 1; nothing was pushed")
-        if subprocess.run([sys.executable, "-I", gate, "--commits", "origin/main..HEAD"], cwd=a.repo).returncode:
+        if subprocess.run([sys.executable, "-I", gate, "--commits", "refs/remotes/origin/main..HEAD"], cwd=a.repo).returncode:
             sys.exit("contribute: the privacy gate failed on the commit to push; nothing was pushed")
     run(["git", "push", "-u", "origin", branch], a.repo, a.dry_run)
     run(["gh", "pr", "create", "--draft", "--base", "main", "--head", branch, "--title", f"practice: {a.slug}",

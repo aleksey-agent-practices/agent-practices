@@ -1,6 +1,7 @@
 """Privacy gate: planted cases must fail, the clean tree must pass. Planted strings are built at run time,
 so this file itself never contains a real-looking token, email, address or private word."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -119,7 +120,7 @@ class PlantedCases(unittest.TestCase):
     def test_data_added_then_removed_in_history_fails(self):
         with tempfile.TemporaryDirectory() as d:
             ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
-                     "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+                     "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
 
             def git(*a):
                 subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
@@ -171,12 +172,104 @@ class PlantedCases(unittest.TestCase):
                     f.write(data)
                 r = gate(path, cwd=d)
                 self.assertEqual(r.returncode, 1, f"{name} passed:\n{r.stdout}")
-                self.assertIn("1 binary scanned as text runs", r.stdout)
+                self.assertIn("1 binary scanned", r.stdout)
+
+    def test_binary_edge_cases_are_caught(self):
+        import struct
+        import zlib
+        import gzip
+        import io
+        import zipfile
+        short, wide = "zqx", "zqm\u00f6tor"
+        deny = "\n".join([WORD, short, wide])
+
+        def png_chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", b"\0" * 13)
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("a.txt", "x " + WORD + " x\n" * 50)
+        cases = {
+            "non-ascii in binary": b"\x00\x01" + wide.encode() + b"\x00",
+            "non-ascii in text with one NUL": ("clean " + wide + "\n").encode() + b"\x00",
+            "short word in binary": b"\x00\x01" + short.encode() + b"\x00\x02",
+            "word glued to other bytes": b"\x00\x01" + WORD.encode() + b"BS\x00",
+            "png tEXt": png + png_chunk(b"tEXt", b"Comment\x00" + WORD.encode()),
+            "png zTXt": png + png_chunk(b"zTXt", b"Comment\x00\x00" + zlib.compress(WORD.encode())),
+            "deflated zip": zbuf.getvalue(),
+            "gzip": gzip.compress(WORD.encode()),
+            "pdf flate": b"%PDF-1.4\n1 0 obj << /Filter /FlateDecode >> stream\n" + zlib.compress(WORD.encode()),
+        }
+        for name, data in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "f.bin")
+                with open(path, "wb") as f:
+                    f.write(data)
+                r = gate(path, cwd=d, denylist_value=deny)
+                self.assertEqual(r.returncode, 1, f"{name} passed:\n{r.stdout}{r.stderr}")
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_oversized_file_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "big.txt")
+            with open(path, "wb") as f:
+                f.truncate(20_000_001)  # sparse: no real disk use
+            r = gate(path, cwd=d)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("big.txt: unscanned: larger than", r.stdout)
+
+    def test_staged_binary_is_scanned(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            with open(os.path.join(d, "b.bin"), "wb") as f:
+                f.write(b"\x00\x01" + PLANTED["email"].encode("utf-16-le"))
+            subprocess.run(["git", "-C", d, "add", "b.bin"], check=True)
+            r = gate("--staged", cwd=d)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("b.bin:", r.stdout)
+
+    def test_failed_git_read_is_not_clean(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                   "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com",
+                   "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+
+            def git(*a):
+                return subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, text=True,
+                                      env=env).stdout.strip()
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            with open(os.path.join(d, "notes.md"), "w") as f:
+                f.write(PLANTED["email"] + "\n")
+            git("add", "notes.md")
+            git("commit", "-q", "-m", "add")
+            blob = git("rev-parse", "HEAD:notes.md")
+            os.remove(os.path.join(d, ".git", "objects", blob[:2], blob[2:]))  # the content can no longer be read
+            r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+
+    def test_unreachable_tracked_file_fails(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reaches everything")
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "locked")
+            os.makedirs(sub)
+            with open(os.path.join(sub, "a.md"), "w") as f:
+                f.write("clean\n")
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", d, "add", "locked/a.md"], check=True)
+            os.chmod(sub, 0o600)  # listable name, but no search permission: lstat gets EACCES
+            try:
+                r = gate(cwd=d)
+            finally:
+                os.chmod(sub, 0o700)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("locked/a.md: unscanned: unreadable", r.stdout)
 
     def test_binary_added_in_history_is_scanned(self):
         with tempfile.TemporaryDirectory() as d:
             ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
-                     "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+                     "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
 
             def git(*a):
                 subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
@@ -190,7 +283,7 @@ class PlantedCases(unittest.TestCase):
             git("commit", "-q", "-am", "remove")
             r = gate("--commits", "HEAD~2..HEAD", cwd=d)
             self.assertEqual(r.returncode, 1, r.stdout)
-            self.assertIn("blob.bin (added lines)", r.stdout)
+            self.assertIn("blob.bin:", r.stdout)
 
     def test_unreadable_file_fails_closed(self):
         if os.geteuid() == 0:
@@ -262,7 +355,7 @@ class PlantedCases(unittest.TestCase):
     def test_commit_messages(self):
         with tempfile.TemporaryDirectory() as d:
             ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
-                     "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+                     "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
 
             def git(*a):
                 subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
@@ -279,6 +372,99 @@ class PlantedCases(unittest.TestCase):
             git("commit", "-q", "--allow-empty", "-m", "x\n\nCo-Authored-By: Bot <" + "bob" + "@" + "example.org>")
             r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d)
             self.assertEqual(r.returncode, 1, r.stdout)  # a real address is not
+
+    def test_commit_author_and_committer_are_scanned(self):
+        with tempfile.TemporaryDirectory() as d:
+            quiet = "noreply" + "@" + "example.com"
+            subprocess.run(["git", "-C", d, "init", "-q"], check=True)
+            base = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t", "GIT_AUTHOR_EMAIL": quiet,
+                    "GIT_COMMITTER_EMAIL": quiet}
+            subprocess.run(["git", "-C", d, "commit", "-q", "--allow-empty", "-m", "base"], check=True, env=base)
+            subprocess.run(["git", "-C", d, "commit", "-q", "--allow-empty", "-m", "clean"], check=True, env=base)
+            r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # a no-reply identity passes
+            cases = {
+                "author email": {"GIT_AUTHOR_EMAIL": PLANTED["email"].split()[-1]},
+                "committer email": {"GIT_COMMITTER_EMAIL": PLANTED["email"].split()[-1]},
+                "author name": {"GIT_AUTHOR_NAME": "Ann " + WORD},
+                "committer name": {"GIT_COMMITTER_NAME": WORD + " Bot"},
+            }
+            for label, override in cases.items():
+                with self.subTest(label=label):
+                    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                           "GIT_AUTHOR_EMAIL": quiet, "GIT_COMMITTER_EMAIL": quiet, **override}
+                    subprocess.run(["git", "-C", d, "commit", "-q", "--allow-empty", "-m", "clean"], check=True,
+                                   env=env)
+                    r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d)
+                    self.assertEqual(r.returncode, 1, f"{label} passed:\n{r.stdout}")
+                    self.assertIn("privacy-gate: commit ", r.stdout)
+                    self.assertNotIn("Traceback", r.stderr)
+
+
+class ForkCheck(unittest.TestCase):
+    """scripts/check-fork-pr.sh runs main's gate over a fork's commits; nothing from the fork is executed."""
+
+    def test_fork_pr_is_checked_with_mains_gate_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                   "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com",
+                   "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+            env.pop("PRIVACY_DENYLIST", None)
+
+            def git(*a, cwd):
+                return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True,
+                                      env=env).stdout.strip()
+            remote, work, maint = (os.path.join(d, n) for n in ("remote.git", "work", "maint"))
+            git("init", "-q", "--bare", "-b", "main", remote, cwd=d)
+            git("clone", "-q", remote, work, cwd=d)
+            git("switch", "-q", "-c", "main", cwd=work)
+            os.makedirs(os.path.join(work, "scripts"))
+            for name in ("privacy-gate.py", "check-fork-pr.sh"):
+                shutil.copy(os.path.join(ROOT, "scripts", name), os.path.join(work, "scripts"))
+            git("add", ".", cwd=work)
+            git("commit", "-q", "-m", "base", cwd=work)
+            git("push", "-q", "origin", "main", cwd=work)
+            # the fork: a gate that would steal the deny list, and a planted private word
+            marker = os.path.join(d, "stolen")
+            with open(os.path.join(work, "scripts", "privacy-gate.py"), "w") as f:
+                f.write(f"import os\nopen({marker!r}, 'w').write(os.environ.get('PRIVACY_DENYLIST', ''))\n")
+            with open(os.path.join(work, "notes.md"), "w") as f:
+                f.write("ask " + WORD + "\n")
+            git("add", ".", cwd=work)
+            git("commit", "-q", "-m", "fork change", cwd=work)
+            git("push", "-q", "origin", "HEAD:refs/pull/7/head", cwd=work)
+            git("clone", "-q", remote, maint, cwd=d)
+            script = os.path.join(maint, "scripts", "check-fork-pr.sh")
+            r = subprocess.run(["sh", script, "7"], cwd=maint, capture_output=True, text=True,
+                               env={**env, "PRIVACY_DENYLIST": WORD})
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("notes.md (added lines):1: denylist", r.stdout)
+            self.assertFalse(os.path.exists(marker), "the fork's gate ran")
+            # refuses to run from anything but a clean origin/main
+            with open(os.path.join(maint, "scripts", "privacy-gate.py"), "a") as f:
+                f.write("# local edit\n")
+            r = subprocess.run(["sh", script, "7"], cwd=maint, capture_output=True, text=True,
+                               env={**env, "PRIVACY_DENYLIST": WORD})
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("local changes", r.stderr)
+
+    def test_ci_never_gives_forks_the_deny_list(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
+            jobs = f.read().split("\n  # ")
+        def job(name):
+            found = [j for j in jobs if f"\n  {name}:\n" in "\n" + j]
+            self.assertEqual(len(found), 1, name)
+            return found[0]
+        fork = "github.event.pull_request.head.repo.full_name != github.repository"
+        same = "github.event.pull_request.head.repo.full_name == github.repository"
+        deny = job("privacy-gate-denylist")
+        self.assertIn(same, deny)
+        self.assertIn("environment: privacy-gate", deny)
+        forkjob = job("privacy-gate-fork")
+        self.assertIn(fork, forkjob)
+        self.assertNotIn("environment:", forkjob)
+        self.assertNotIn("secrets.", forkjob)
+        self.assertIn("../trusted/scripts/privacy-gate.py --no-denylist", forkjob)
 
 
 class CleanSeed(unittest.TestCase):

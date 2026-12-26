@@ -133,7 +133,7 @@ class Install(unittest.TestCase):
         hook = os.path.join(clone, ".git", "hooks", "pre-commit")
         self.assertTrue(os.access(hook, os.X_OK))
         ident = {**env, "PRIVACY_DENYLIST": "zq" + "plantedword", "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
-                 "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+                 "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
         with open(os.path.join(clone, "planted.md"), "w") as f:
             f.write("ask " + "zq" + "plantedword\n")
         subprocess.run(["git", "-C", clone, "add", "planted.md"], check=True)

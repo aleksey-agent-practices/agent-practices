@@ -31,7 +31,7 @@ jobs:
           python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
       - name: Fork notice
         if: github.event.pull_request.head.repo.full_name != github.repository
-        run: echo "::notice title=privacy-gate::The deny list does not run on pull requests from forks. A maintainer runs the gate with it locally before merging."
+        run: echo "::notice title=privacy-gate::The deny list does not run on pull requests from forks. privacy-gate-fork runs the base branch's gate; a maintainer runs scripts/check-fork-pr.sh with the deny list before merging."
 
   # Pushes to main (merged, reviewed code): the full gate with the deny list. The secret lives in the
   # "privacy-gate" environment, limited to the main branch.
@@ -93,6 +93,36 @@ jobs:
           if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
           python3 -I ../trusted/scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
 
+  # Pull requests from forks: the base branch's gate on the change as data, built-in rules only. No
+  # environment, so no secret is reachable; the fork's own copy of this file and of the gate is not used.
+  privacy-gate-fork:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the trusted gate (base branch)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Check out the change as data
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          fetch-depth: 0
+          path: change
+          persist-credentials: false
+      - name: Privacy gate, built-in rules (no deny list on forks)
+        working-directory: change
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch -q --no-tags "${{ github.event.pull_request.base.repo.clone_url }}" "$BASE_SHA" || true
+          range="HEAD"
+          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
+          python3 -I ../trusted/scripts/privacy-gate.py --no-denylist --commits "$range"
+
   tests:
     if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
@@ -106,6 +136,6 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Shellcheck
-        run: shellcheck install.sh
+        run: shellcheck install.sh scripts/check-fork-pr.sh
       - name: Report-card examples
         run: for f in skills/report-cards/examples/*.json; do node skills/report-cards/card.mjs check "$f"; done
