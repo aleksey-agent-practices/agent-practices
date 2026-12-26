@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def run_hook(script, event, extra_env=None):
     env = {**os.environ, **(extra_env or {})}
     r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "hooks", script)], input=json.dumps(event),
-                       capture_output=True, text=True, env=env)
+                       capture_output=True, text=True, env=env, timeout=10)
     assert r.returncode == 0, r.stderr
     if not r.stdout.strip():
         return None
@@ -60,6 +60,27 @@ class ProdGuard(unittest.TestCase):
                                    capture_output=True, text=True, env={**os.environ, **env})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_unreadable_hosts_file_asks(self):
+        bad = os.path.join(self.tmp.name, "bad-hosts")
+        with open(bad, "wb") as f:
+            f.write(b"prod.example.com\n\xff\xfe broken\n")  # not valid UTF-8
+        folder = os.path.join(self.tmp.name, "hosts-is-a-folder")
+        os.makedirs(folder)
+        bom = os.path.join(self.tmp.name, "bom-hosts")
+        with open(bom, "wb") as f:
+            f.write(b"\xef\xbb\xbfprod.example.com\n")
+        dangling = os.path.join(self.tmp.name, "dangling-hosts")
+        os.symlink(os.path.join(self.tmp.name, "nowhere"), dangling)
+        fifo = os.path.join(self.tmp.name, "fifo-hosts")
+        os.mkfifo(fifo)
+        with self.subTest(path="bom"):  # a BOM must not hide the first host
+            env = {"PROD_GUARD_HOSTS": bom, "HOME": self.tmp.name}
+            self.assertEqual(self.decide("Bash", {"command": "curl https://prod.example.com/x"}, env), "ask")
+        for path in (bad, folder, dangling, fifo):
+            with self.subTest(path=path):
+                env = {"PROD_GUARD_HOSTS": path, "HOME": self.tmp.name}
+                self.assertEqual(self.decide("Bash", {"command": "ls -la"}, env), "ask")
 
     def test_inline_comment_after_mode(self):
         with open(self.hosts, "a") as f:

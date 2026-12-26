@@ -23,12 +23,17 @@ jobs:
       - name: Privacy gate (files, commit messages and every added line)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Without a deny list the built-in rules still run and the job shows a warning that the deny
-          # list was skipped; it does not fail for that alone.
-          range="HEAD"
-          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
+          # list was skipped; it does not fail for that alone. The commits checked end at the pull
+          # request's head, not at the test merge commit GitHub makes for the run (never part of history).
+          range="$HEAD_SHA"
+          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..$HEAD_SHA"; fi
           python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
+      - name: Fork notice
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: echo "::notice title=privacy-gate::The deny list does not run on pull requests from forks. privacy-gate-fork runs the base branch's gate; a maintainer runs scripts/check-fork-pr.sh with the deny list before merging."
 
   # Pushes to main (merged, reviewed code): the full gate with the deny list. The secret lives in the
   # "privacy-gate" environment, limited to the main branch.
@@ -57,10 +62,11 @@ jobs:
   # request cannot change it; the gate is the base branch's copy; the pull request's files are only read as
   # data, never run. The secret lives in the "privacy-gate" environment, limited to the main branch, so a
   # workflow on any other branch cannot use it. Until the base branch has this job, it does not run.
-  # On a pull request from a fork the log is readable by an untrusted author, so deny-list hits show as a
-  # count only: file:line would let them probe for the private words one guess at a time.
+  # Never on a pull request from a fork: its author controls the input and reads the result, and even a hit
+  # count or a pass/fail lets them test guesses for the private words. For forks a maintainer runs the gate
+  # with the deny list locally before merging (CONTRIBUTING.md); privacy-gate-main checks main after a merge.
   privacy-gate-denylist:
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     environment: privacy-gate
     steps:
@@ -83,14 +89,41 @@ jobs:
         env:
           PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          FROM_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          hide=""
-          if [ "$FROM_FORK" != "false" ]; then hide="--hide-denylist-locations"; fi
           git fetch -q --no-tags "${{ github.event.pull_request.base.repo.clone_url }}" "$BASE_SHA" || true
           range="HEAD"
           if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
-          python3 -I ../trusted/scripts/privacy-gate.py --allow-missing-denylist $hide --commits "$range"
+          python3 -I ../trusted/scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
+
+  # Pull requests from forks: the base branch's gate on the change as data, built-in rules only. No
+  # environment, so no secret is reachable; the fork's own copy of this file and of the gate is not used.
+  privacy-gate-fork:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the trusted gate (base branch)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Check out the change as data
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          fetch-depth: 0
+          path: change
+          persist-credentials: false
+      - name: Privacy gate, built-in rules (no deny list on forks)
+        working-directory: change
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch -q --no-tags "${{ github.event.pull_request.base.repo.clone_url }}" "$BASE_SHA" || true
+          range="HEAD"
+          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
+          python3 -I ../trusted/scripts/privacy-gate.py --no-denylist --commits "$range"
 
   tests:
     if: github.event_name != 'pull_request_target'
@@ -105,6 +138,6 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Shellcheck
-        run: shellcheck install.sh
+        run: shellcheck install.sh scripts/check-fork-pr.sh
       - name: Report-card examples
         run: for f in skills/report-cards/examples/*.json; do node skills/report-cards/card.mjs check "$f"; done

@@ -189,7 +189,7 @@ def main(argv):
     ap = argparse.ArgumentParser(prog="install.sh", description="Install agent-practices for Claude Code or bb.")
     ap.add_argument("--target", required=True, choices=["claude-code", "bb"])
     ap.add_argument("--dry-run", action="store_true", help="print what would change; write nothing")
-    ap.add_argument("--data-dir", help="bb data dir (default: $BB_DATA_DIR); bb target only")
+    ap.add_argument("--data-dir", help="bb data dir; required for --target bb, never taken from the environment")
     ap.add_argument("--no-hooks", action="store_true", help="do not install hooks or touch settings.json")
     ap.add_argument("--pre-commit", choices=["yes", "no", "ask"], default="ask",
                     help="install the privacy-gate pre-commit hook in this checkout (default: ask if interactive)")
@@ -200,13 +200,19 @@ def main(argv):
         instructions = os.path.join(home, ".claude", "CLAUDE.md")
         skills_dir = os.path.join(home, ".claude", "skills")
     else:
-        data_dir = args.data_dir or os.environ.get("BB_DATA_DIR")
+        # Never a discovered default: an agent's environment points at the live data dir every thread reads.
+        data_dir = args.data_dir
         if not data_dir:
-            sys.exit("install: --target bb needs --data-dir or $BB_DATA_DIR")
+            sys.exit("install: --target bb needs an explicit --data-dir DIR (it is never read from the environment)")
+        data_dir = os.path.abspath(os.path.expanduser(data_dir))
         if not os.path.isdir(data_dir):
             sys.exit(f"install: bb data dir {data_dir} does not exist")
         instructions = os.path.join(data_dir, "AGENTS.md")
         skills_dir = os.path.join(data_dir, "skills")
+    print(f"install: target {args.target}{' (dry run)' if args.dry_run else ''}\n"
+          f"  instructions {instructions}\n  skills       {skills_dir}\n"
+          f"  hooks        {'none (--no-hooks)' if args.no_hooks else os.path.join(home, '.local', 'share', 'agent-practices', 'hooks') + ', merged into ' + os.path.join(home, '.claude', 'settings.json')}",
+          flush=True)
     install_instructions(plan, instructions)
     install_skills(plan, skills_dir)
     if not args.no_hooks:

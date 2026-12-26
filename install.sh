@@ -2,7 +2,7 @@
 # Install agent-practices into Claude Code or bb.
 #
 #   ./install.sh --target claude-code [--dry-run]
-#   ./install.sh --target bb [--data-dir DIR] [--dry-run]      (DIR defaults to $BB_DATA_DIR)
+#   ./install.sh --target bb --data-dir DIR [--dry-run]        (DIR is required, never discovered)
 #   options: --no-hooks, --pre-commit yes|no|ask
 #
 # Writes a marked block into ~/.claude/CLAUDE.md or <dataDir>/AGENTS.md, copies the skills, and merges the
