@@ -23,11 +23,13 @@ jobs:
       - name: Privacy gate (files, commit messages and every added line)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Without a deny list the built-in rules still run and the job shows a warning that the deny
-          # list was skipped; it does not fail for that alone.
-          range="HEAD"
-          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..HEAD"; fi
+          # list was skipped; it does not fail for that alone. The commits checked end at the pull
+          # request's head, not at the test merge commit GitHub makes for the run (never part of history).
+          range="$HEAD_SHA"
+          if git cat-file -e "$BASE_SHA" 2>/dev/null; then range="$BASE_SHA..$HEAD_SHA"; fi
           python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
       - name: Fork notice
         if: github.event.pull_request.head.repo.full_name != github.repository

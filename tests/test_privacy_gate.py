@@ -465,6 +465,8 @@ class ForkCheck(unittest.TestCase):
         self.assertNotIn("environment:", forkjob)
         self.assertNotIn("secrets.", forkjob)
         self.assertIn("../trusted/scripts/privacy-gate.py --no-denylist", forkjob)
+        # the pull_request job checks the pull request's own commits, not GitHub's test merge commit
+        self.assertIn('range="$BASE_SHA..$HEAD_SHA"', job("privacy-gate"))
 
 
 class CleanSeed(unittest.TestCase):
