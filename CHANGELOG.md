@@ -17,6 +17,9 @@
 
 ### Changed (review rounds 1-4)
 
+- install.sh: `--target bb` needs an explicit `--data-dir` (no longer read from `$BB_DATA_DIR`) and prints every
+  target path before writing; the side effect that prompted it is in `docs/corrections.md`.
+
 - git-guard is not part of this release: three review rounds each found new shell forms that got past a
   text-parsing hook. It ships later as an early-warning layer; server-side branch rules are the boundary
   (`practices/guards-are-hooks.md`).
