@@ -36,7 +36,20 @@ class Install(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def refuse_real_dirs(self, args):
+        """Side-effect check: a test may only install into its own temp folder, and never into a folder that
+        holds a bb.db unless the test made it as a fixture (marked by .test-fixture)."""
+        for i, a in enumerate(args):
+            if a == "--data-dir":
+                path = os.path.realpath(args[i + 1])
+                self.assertTrue(path.startswith(os.path.realpath(self.tmp.name) + os.sep),
+                                f"refusing a data dir outside the test's temp folder: {path}")
+                if os.path.exists(os.path.join(path, "bb.db")):
+                    self.assertTrue(os.path.exists(os.path.join(path, ".test-fixture")),
+                                    f"refusing a real bb data dir (bb.db, no fixture marker): {path}")
+
     def install(self, *args):
+        self.refuse_real_dirs(args)
         env = {"HOME": self.home, "PATH": os.environ["PATH"]}
         r = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), *args], capture_output=True, text=True,
                            env=env, stdin=subprocess.DEVNULL)
@@ -120,7 +133,7 @@ class Install(unittest.TestCase):
         hook = os.path.join(clone, ".git", "hooks", "pre-commit")
         self.assertTrue(os.access(hook, os.X_OK))
         ident = {**env, "PRIVACY_DENYLIST": "zq" + "plantedword", "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
-                 "GIT_AUTHOR_EMAIL": "t" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "t" + "@" + "example.com"}
+                 "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
         with open(os.path.join(clone, "planted.md"), "w") as f:
             f.write("ask " + "zq" + "plantedword\n")
         subprocess.run(["git", "-C", clone, "add", "planted.md"], check=True)
@@ -151,6 +164,37 @@ class Install(unittest.TestCase):
         r = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--target", "bb"], capture_output=True,
                            text=True, env={"HOME": self.home, "PATH": os.environ["PATH"]})
         self.assertNotEqual(r.returncode, 0)
+
+    def test_bb_never_uses_the_environment_data_dir(self):
+        # An agent's environment points BB_DATA_DIR at the live data dir every thread reads.
+        live = os.path.join(self.tmp.name, "live")
+        os.makedirs(live)
+        for name in ("bb.db", ".test-fixture", "AGENTS.md"):
+            open(os.path.join(live, name), "w").close()
+        before = snapshot(live)
+        for extra in ([], ["--dry-run"]):
+            r = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--target", "bb", "--pre-commit", "no",
+                                *extra], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                               env={"HOME": self.home, "PATH": os.environ["PATH"], "BB_DATA_DIR": live})
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("explicit --data-dir", r.stderr)
+        self.assertEqual(snapshot(live), before)
+
+    def test_target_printed_before_any_write(self):
+        out = self.install("--target", "bb", "--data-dir", self.data, "--pre-commit", "no")
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "install: target bb")
+        self.assertIn(f"instructions {os.path.join(self.data, 'AGENTS.md')}", lines[1])
+        self.assertIn(f"skills       {os.path.join(self.data, 'skills')}", lines[2])
+
+    def test_helper_refuses_a_real_data_dir(self):
+        real = os.path.join(self.tmp.name, "real")
+        os.makedirs(real)
+        open(os.path.join(real, "bb.db"), "w").close()  # a bb.db with no fixture marker
+        with self.assertRaises(AssertionError):
+            self.refuse_real_dirs(["--data-dir", real])
+        with self.assertRaises(AssertionError):
+            self.refuse_real_dirs(["--data-dir", os.path.expanduser("~")])
 
 
 if __name__ == "__main__":

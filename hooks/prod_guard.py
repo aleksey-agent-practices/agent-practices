@@ -26,7 +26,8 @@ Checked:
   Bash      the command, and the content of every existing file the command names (a script it runs),
             up to 2 MB each;
   browser   tools whose name mentions fetch, browser, navigate or playwright: every string in the input.
-With no hosts file the production check passes everything (and install.sh warns). It never allows on its own: normal
+With no hosts file the production check passes everything (and install.sh warns); a hosts file that exists but
+cannot be read or decoded makes every call ask. It never allows on its own: normal
 permission rules still apply on top of it. Asks are appended to ~/.config/agent-practices/prod-guard.log.
 """
 import datetime
@@ -34,6 +35,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import sys
 
 MAX_BYTES = 2_000_000
@@ -50,11 +52,27 @@ def config_path():
 
 
 def load():
+    """(entries, mode, problem). Only a missing hosts file means "no production configured"; a file that exists
+    but cannot be read or decoded is a problem, and every call then asks (fail closed)."""
+    path = config_path()
     try:
-        with open(config_path(), encoding="utf-8") as f:
-            lines = [ln.strip() for ln in f.read().splitlines()]
-    except OSError:
-        return [], "ask"
+        os.lstat(path)
+    except FileNotFoundError:
+        return [], "ask", None  # nothing configured; a dangling symlink is not this case (lstat finds it)
+    except OSError as e:
+        return [], "ask", f"the production hosts file could not be reached ({type(e).__name__})."
+    try:
+        # O_NONBLOCK: a FIFO in its place must not hang the hook (a hook that times out lets the call through).
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return [], "ask", "the production hosts file is not a regular file."
+            raw = f.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
+            return [], "ask", "the production hosts file is too large."
+        lines = [ln.strip() for ln in raw.decode("utf-8-sig").splitlines()]  # -sig: a BOM is not part of a host
+    except (OSError, UnicodeDecodeError) as e:
+        return [], "ask", f"the production hosts file could not be read ({type(e).__name__})."
     mode = "ask"
     entries = []
     for ln in lines:
@@ -65,7 +83,7 @@ def load():
             mode = ln.split(":", 1)[1].strip().lower()
             continue
         entries.append(ln.lower())
-    return entries, mode
+    return entries, mode, None
 
 
 def strings(value):
@@ -135,19 +153,23 @@ def check(event, entries):
     return None
 
 
-def main():
-    entries, mode = load()
+def decide():
+    entries, mode, problem = load()
     try:
         event = json.load(sys.stdin)
     except ValueError:
         event = None
     if not isinstance(event, dict):
-        event, reason = {}, "the hook input was not a JSON object."  # fail closed: ask, never pass unseen
-    else:
-        try:
-            reason = guard_config(event) or check(event, entries)
-        except Exception as e:  # noqa: BLE001 - any crash must ask, not fail open
-            reason = f"the guard could not check this call ({type(e).__name__})."
+        return {}, "the hook input was not a JSON object.", mode  # fail closed: ask, never pass unseen
+    reason = guard_config(event) or problem or check(event, entries)
+    return event, reason, mode
+
+
+def main():
+    try:
+        event, reason, mode = decide()
+    except Exception as e:  # noqa: BLE001 - any crash, including reading config, must ask, not fail open
+        event, reason, mode = {}, f"the guard could not check this call ({type(e).__name__}).", "ask"
     if not reason:
         return 0
     try:

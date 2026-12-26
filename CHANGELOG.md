@@ -15,6 +15,22 @@
   rules and warns that the deny list was skipped), and `install.sh --target claude-code|bb`.
 - `evals/`: placeholder README for the harness regression runner.
 
+### Security (after the seed review)
+
+- privacy gate: never follows a tracked symlink (the link text is scanned); binary data is decoded as UTF-8 and
+  UTF-16 and scanned, deny-list words need no word boundary there; compressed content, archives and PDFs fail; a file
+  it cannot reach or read, or one over 20 MB, fails; failed git reads fail; `--commits` also scans author and
+  committer names and emails, and binary files in full.
+- CI: the deny-list job no longer runs on pull requests from forks (a hit count or pass/fail would let the
+  author test guesses); `privacy-gate-fork` runs the base branch's gate on them without the deny list, and a
+  maintainer runs `scripts/check-fork-pr.sh` (main's gate over the fork's commits as data) before merging one.
+- prod-guard: a hosts file that exists but cannot be read or decoded, a dangling symlink, or a non-regular
+  file (a FIFO cannot hang it) makes every call ask; a UTF-8 BOM no longer hides the first host.
+- practices-contribute: the branch starts at `origin/main`, and the gate checks the one commit to be pushed,
+  so earlier local commits are never published with it.
+- install.sh: `--target bb` needs an explicit `--data-dir` (no longer read from `$BB_DATA_DIR`) and prints every
+  target path before writing; the side effect that prompted it is in `docs/corrections.md`.
+
 ### Changed (review rounds 1-4)
 
 - git-guard is not part of this release: three review rounds each found new shell forms that got past a
