@@ -170,7 +170,7 @@ def container(data):
             return kind
     if b"\0" in data and b"PK\x03\x04" in data:
         return "embedded zip"
-    if b"%PDF-" in data[:1024]:
+    if data.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
         return "PDF (its streams may be compressed)"
     if data.startswith(b"\x89PNG") and (b"zTXt" in data or b"iTXt" in data):
         return "PNG with compressed text"

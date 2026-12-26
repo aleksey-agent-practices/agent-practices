@@ -210,6 +210,13 @@ class PlantedCases(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, f"{name} passed:\n{r.stdout}{r.stderr}")
                 self.assertNotIn("Traceback", r.stderr)
 
+    def test_text_that_mentions_a_pdf_header_passes(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "notes.py")
+            with open(path, "w") as f:
+                f.write('MAGIC = b"%' + 'PDF-"  # a PDF starts with this\n')
+            self.assertEqual(gate(path, cwd=d).returncode, 0)
+
     def test_oversized_file_fails(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "big.txt")
