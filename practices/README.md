@@ -14,3 +14,5 @@ One page per practice: what it is, why, evidence that it worked (generic numbers
 - [Corrected twice becomes a check](corrections-ledger.md)
 - [A privacy gate before anything is published](privacy-gate.md)
 - [One push per round, stop after three failed rounds](three-rounds-stop.md)
+- [Agent-first: the human gets only what must stay human](agent-first.md)
+- [A go counts only in the thread where the human typed it](go-in-its-own-thread.md)

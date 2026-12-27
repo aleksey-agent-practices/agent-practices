@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Practices: agent-first (the human gets only one-time grants and a closed list of must-stay-human items), and
+  a go counts only in the thread where it was typed.
+
 ### Changed
 
 - CI: the pull_request_target jobs (deny list, forks) move to `.github/workflows/privacy-gate-target.yml` and
