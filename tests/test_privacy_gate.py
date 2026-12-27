@@ -1,6 +1,7 @@
 """Privacy gate: planted cases must fail, the clean tree must pass. Planted strings are built at run time,
 so this file itself never contains a real-looking token, email, address or private word."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -457,10 +458,14 @@ class ForkCheck(unittest.TestCase):
             self.assertIn("local changes", r.stderr)
 
     def test_ci_never_gives_forks_the_deny_list(self):
-        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
-            jobs = f.read().split("\n  # ")
+        wf = os.path.join(ROOT, ".github", "workflows")
+        with open(os.path.join(wf, "ci.yml")) as f:
+            ci = f.read()
+        with open(os.path.join(wf, "privacy-gate-target.yml")) as f:
+            target = f.read()
+        jobs = target.split("\n  privacy-gate-")
         def job(name):
-            found = [j for j in jobs if f"\n  {name}:\n" in "\n" + j]
+            found = [j for j in jobs if j.startswith(name.removeprefix("privacy-gate-") + ":\n")]
             self.assertEqual(len(found), 1, name)
             return found[0]
         fork = "github.event.pull_request.head.repo.full_name != github.repository"
@@ -468,13 +473,35 @@ class ForkCheck(unittest.TestCase):
         deny = job("privacy-gate-denylist")
         self.assertIn(same, deny)
         self.assertIn("environment: privacy-gate", deny)
+        self.assertIn("--hide-denylist-locations", deny)
         forkjob = job("privacy-gate-fork")
         self.assertIn(fork, forkjob)
         self.assertNotIn("environment:", forkjob)
         self.assertNotIn("secrets.", forkjob)
-        self.assertIn("../trusted/scripts/privacy-gate.py --no-denylist", forkjob)
-        # the pull_request job checks the pull request's own commits, not GitHub's test merge commit
-        self.assertIn('range="$BASE_SHA..$HEAD_SHA"', job("privacy-gate"))
+        self.assertIn("scripts/privacy-gate.py --no-denylist", forkjob)
+        # the pull request job checks the pull request's own commits, not GitHub's test merge commit
+        self.assertIn('range="$BASE_SHA..$HEAD_SHA"', ci)
+
+    def test_no_job_with_a_secret_or_pull_request_target_runs_head_code(self):
+        """pull_request_target and secrets never meet the pull request's code: in privacy-gate-target.yml every
+        checkout is the base commit, and ci.yml (which runs head code) has no pull_request_target and its only
+        secret is on pushes to main."""
+        wf = os.path.join(ROOT, ".github", "workflows")
+        with open(os.path.join(wf, "privacy-gate-target.yml")) as f:
+            target = f.read()
+        with open(os.path.join(wf, "ci.yml")) as f:
+            ci = f.read()
+        refs = re.findall(r"^\s+ref: (.+)$", target, re.M)
+        self.assertEqual(refs, ["${{ github.event.pull_request.base.sha }}"] * 2)
+        self.assertNotIn("repository: ${{ github.event.pull_request.head", target)
+        self.assertNotIn("working-directory", target)
+        self.assertEqual(target.count("persist-credentials: false"), target.count("actions/checkout@"))
+        self.assertNotIn("pull_request_target", ci.split("jobs:")[0])
+        self.assertNotIn("pull_request_target", ci.split("jobs:")[1].replace("No job in this file runs on pull_request_target", ""))
+        self.assertEqual(ci.count("secrets."), 1)
+        main_job = ci[ci.index("  privacy-gate-main:"):ci.index("  tests:")]
+        self.assertIn("if: github.event_name == 'push'", main_job)
+        self.assertIn("secrets.", main_job)
 
 
 class CleanSeed(unittest.TestCase):
