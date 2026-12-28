@@ -52,14 +52,17 @@ jobs:
         env:
           PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
           BASE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -n "$BASE_SHA" ] && ! printf '%s' "$BASE_SHA" | grep -qE '^0+$' && git cat-file -e "$BASE_SHA" 2>/dev/null; then
             range="$BASE_SHA..HEAD"
           else
             range="HEAD"   # a new branch or the first push: every commit reachable from HEAD
           fi
-          # github.sha is the commit GitHub made for this push; a pull request cannot choose it.
-          python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range" --web-merge-head "$GITHUB_SHA"
+          # Exempt the author email of github.sha only if GitHub's API shows a verified GitHub web merge
+          # (scripts/web-merge-head.sh prints nothing on any doubt or error, and then the gate scans it all).
+          head=$(scripts/web-merge-head.sh "$GITHUB_SHA")
+          python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range" ${head:+--web-merge-head "$head"}
 
   tests:
     runs-on: ubuntu-latest

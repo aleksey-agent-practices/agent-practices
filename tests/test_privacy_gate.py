@@ -411,44 +411,97 @@ class PlantedCases(unittest.TestCase):
 
 
 class WebMergeHead(unittest.TestCase):
-    """A web merge copies the merging person's email into the author line; only GitHub's own commit for this push
-    (--web-merge-head, committed by GitHub's web-flow identity) skips that one email, and nothing else."""
+    """--web-merge-head skips only the author email field of one commit with 2 parents and GitHub's exact web-flow
+    committer. Each case builds a fresh repo, so no case leans on another's commits."""
 
-    def commit(self, d, msg, author_email, committer="GitHub", committer_email="noreply" + "@" + "github.com",
-               author_name="t", merge_of=None):
+    WEB = ("GitHub", "noreply" + "@" + "github.com")
+    QUIET = "noreply" + "@" + "example.com"
+
+    def build(self, d, author_name="t", author_email=None, committer=None, merge=True, message="Merge pull request #1"):
+        author_email = PLANTED["email"].split()[-1] if author_email is None else author_email
+        cn, ce = committer or self.WEB
+        base = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": self.QUIET,
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": self.QUIET}
+        sh = lambda *a, env=base: subprocess.run(["git", "-C", d, *a], check=True, env=env, capture_output=True)
+        sh("init", "-q", "-b", "main")
+        sh("commit", "-q", "--allow-empty", "-m", "base")
         env = {**os.environ, "GIT_AUTHOR_NAME": author_name, "GIT_AUTHOR_EMAIL": author_email,
-               "GIT_COMMITTER_NAME": committer, "GIT_COMMITTER_EMAIL": committer_email}
-        if merge_of:
-            subprocess.run(["git", "-C", d, "merge", "-q", "--no-ff", "-m", msg, merge_of], check=True, env=env,
-                           capture_output=True)
+               "GIT_COMMITTER_NAME": cn, "GIT_COMMITTER_EMAIL": ce}
+        if merge:
+            sh("checkout", "-q", "-b", "topic")
+            sh("commit", "-q", "--allow-empty", "-m", "work")
+            sh("checkout", "-q", "main")
+            sh("merge", "-q", "--no-ff", "-m", message, "topic", env=env)
         else:
-            subprocess.run(["git", "-C", d, "commit", "-q", "--allow-empty", "-m", msg], check=True, env=env)
+            sh("commit", "-q", "--allow-empty", "-m", message, env=env)
         return subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True,
                               check=True).stdout.strip()
 
-    def test_only_githubs_own_head_skips_the_author_email(self):
+    def test_matrix(self):
         real = PLANTED["email"].split()[-1]
-        quiet = "noreply" + "@" + "example.com"
+        cases = [  # (label, build kwargs, pass the head as the flag, expected exit code)
+            ("GitHub web merge, flag on its sha", {}, True, 0),
+            ("same commit, no flag", {}, False, 1),
+            ("GitHub name, other committer email", {"committer": ("GitHub", self.QUIET)}, True, 1),
+            ("other committer name, GitHub email", {"committer": ("Someone", self.WEB[1])}, True, 1),
+            ("single parent (rebase, fast-forward or direct push)", {"merge": False}, True, 1),
+            ("an email inside the author name", {"author_name": "Ann " + real, "author_email": self.QUIET}, True, 1),
+            ("a deny-list word in the author name", {"author_name": "Ann " + WORD}, True, 1),
+            ("an email in a trailer", {"message": "Merge pull request #1\n\nCo-authored-by: A <" + real + ">"}, True, 1),
+            ("an email in the message", {"message": "Merge from " + real}, True, 1),
+        ]
+        for label, kw, flag, want in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as d:
+                head = self.build(d, **kw)
+                extra = ("--web-merge-head", head) if flag else ()
+                r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), *extra, cwd=d)
+                self.assertEqual(r.returncode, want, f"{label}:\n{r.stdout}{r.stderr}")
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_flag_for_another_sha_exempts_nothing(self):
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run(["git", "-C", d, "init", "-q", "-b", "main"], check=True)
-            self.commit(d, "base", quiet, "t", quiet)
-            subprocess.run(["git", "-C", d, "checkout", "-q", "-b", "topic"], check=True)
-            self.commit(d, "work", quiet, "t", quiet)
-            subprocess.run(["git", "-C", d, "checkout", "-q", "main"], check=True)
-            head = self.commit(d, "Merge pull request #1", real, merge_of="topic")
+            self.build(d)
+            r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), "--web-merge-head", "0" * 40, cwd=d)
+            self.assertEqual(r.returncode, 1, r.stdout)
 
-            def run(*a):
-                return gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), *a, cwd=d).returncode
 
-            self.assertEqual(run("--web-merge-head", head), 0)        # GitHub's own merge: passes
-            self.assertEqual(run(), 1)                                # no flag: still flagged
-            self.assertEqual(run("--web-merge-head", "0" * 40), 1)    # another sha: flagged
-            other = self.commit(d, "not a web merge", real, "t", quiet)
-            self.assertEqual(run("--web-merge-head", other), 1)       # committer is not GitHub: flagged
-            named = self.commit(d, "Merge pull request #2", real, author_name="Ann " + WORD)
-            self.assertEqual(run("--web-merge-head", named), 1)       # the author name is still scanned
-            body = self.commit(d, "Merge from " + real, quiet)
-            self.assertEqual(run("--web-merge-head", body), 1)        # the message is still scanned
+class WebMergeHeadScript(unittest.TestCase):
+    """scripts/web-merge-head.sh prints the SHA only when GitHub's API shows a verified web merge, else nothing."""
+
+    SCRIPT = os.path.join(ROOT, "scripts", "web-merge-head.sh")
+    SHA = "a" * 40
+
+    def run_with(self, reply, rc=0, sha=None):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "gh")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nprintf '%s\\n' \"$FAKE_REPLY\"\nexit $FAKE_RC\n")
+            os.chmod(fake, 0o755)
+            env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"], "FAKE_REPLY": reply,
+                   "FAKE_RC": str(rc), "GITHUB_REPOSITORY": "o/r"}
+            r = subprocess.run(["bash", self.SCRIPT, self.SHA if sha is None else sha], capture_output=True,
+                               text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+    def test_verified_web_merge_prints_the_sha(self):
+        web = "noreply" + "@" + "github.com"
+        self.assertEqual(self.run_with(f"{self.SHA} true valid GitHub {web} 2"), self.SHA)
+
+    def test_anything_else_prints_nothing(self):
+        web = "noreply" + "@" + "github.com"
+        for label, reply, rc in [
+            ("unverified", f"{self.SHA} false unsigned GitHub {web} 2", 0),
+            ("bad signature reason", f"{self.SHA} true invalid GitHub {web} 2", 0),
+            ("another committer", f"{self.SHA} true valid Someone {web} 2", 0),
+            ("one parent", f"{self.SHA} true valid GitHub {web} 1", 0),
+            ("another sha in the reply", "b" * 40 + f" true valid GitHub {web} 2", 0),
+            ("API error", f"{self.SHA} true valid GitHub {web} 2", 1),
+            ("empty reply", "", 0),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(self.run_with(reply, rc), "")
+        self.assertEqual(self.run_with("x", sha="not-a-sha"), "")
 
 
 class ForkCheck(unittest.TestCase):
