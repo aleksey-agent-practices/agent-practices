@@ -1,5 +1,6 @@
 """Privacy gate: planted cases must fail, the clean tree must pass. Planted strings are built at run time,
 so this file itself never contains a real-looking token, email, address or private word."""
+import json
 import os
 import re
 import shutil
@@ -417,7 +418,8 @@ class WebMergeHead(unittest.TestCase):
     WEB = ("GitHub", "noreply" + "@" + "github.com")
     QUIET = "noreply" + "@" + "example.com"
 
-    def build(self, d, author_name="t", author_email=None, committer=None, merge=True, message="Merge pull request #1"):
+    def build(self, d, author_name="t", author_email=None, committer=None, merge=True,
+              message="Merge pull request #1", added=None):
         author_email = PLANTED["email"].split()[-1] if author_email is None else author_email
         cn, ce = committer or self.WEB
         base = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": self.QUIET,
@@ -429,6 +431,10 @@ class WebMergeHead(unittest.TestCase):
                "GIT_COMMITTER_NAME": cn, "GIT_COMMITTER_EMAIL": ce}
         if merge:
             sh("checkout", "-q", "-b", "topic")
+            if added is not None:
+                with open(os.path.join(d, "work.txt"), "w") as f:
+                    f.write(added + "\n")
+                sh("add", "work.txt")
             sh("commit", "-q", "--allow-empty", "-m", "work")
             sh("checkout", "-q", "main")
             sh("merge", "-q", "--no-ff", "-m", message, "topic", env=env)
@@ -448,13 +454,26 @@ class WebMergeHead(unittest.TestCase):
             ("an email inside the author name", {"author_name": "Ann " + real, "author_email": self.QUIET}, True, 1),
             ("a deny-list word in the author name", {"author_name": "Ann " + WORD}, True, 1),
             ("an email in a trailer", {"message": "Merge pull request #1\n\nCo-authored-by: A <" + real + ">"}, True, 1),
+            ("added email", {"added": real}, True, 1),
+            ("web address in body", {"added": "clean", "message": "Merge\n\n" + self.WEB[1]}, True, 1),
             ("an email in the message", {"message": "Merge from " + real}, True, 1),
         ]
         for label, kw, flag, want in cases:
             with self.subTest(label), tempfile.TemporaryDirectory() as d:
                 head = self.build(d, **kw)
                 extra = ("--web-merge-head", head) if flag else ()
-                r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), *extra, cwd=d)
+                # Exclude both parents and scan no working files that could mask a missed merge diff.
+                deny = self.WEB[1] if label == "web address in body" else WORD
+                r = gate("--commits", "HEAD^!", os.path.join(d, ".git", "HEAD"), *extra, cwd=d,
+                         denylist_value=deny)
+                if label == "added email":
+                    self.assertIn(f"commit {head[:12]} work.txt (added lines):1: email", r.stdout)
+                if label == "web address in body":
+                    # No-reply addresses are allowed in messages unless denied. Check both occurrences.
+                    for line in (2, 5):
+                        self.assertIn(f"commit {head[:12]}:{line}: denylist", r.stdout)
+                if "added" in kw:
+                    self.assertNotIn(f"commit {head[:12]}:1: email", r.stdout)
                 self.assertEqual(r.returncode, want, f"{label}:\n{r.stdout}{r.stderr}")
                 self.assertNotIn("Traceback", r.stderr)
 
@@ -471,37 +490,67 @@ class WebMergeHeadScript(unittest.TestCase):
     SCRIPT = os.path.join(ROOT, "scripts", "web-merge-head.sh")
     SHA = "a" * 40
 
-    def run_with(self, reply, rc=0, sha=None):
-        with tempfile.TemporaryDirectory() as d:
-            fake = os.path.join(d, "gh")
-            with open(fake, "w") as f:
-                f.write("#!/bin/sh\nprintf '%s\\n' \"$FAKE_REPLY\"\nexit $FAKE_RC\n")
-            os.chmod(fake, 0o755)
-            env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"], "FAKE_REPLY": reply,
-                   "FAKE_RC": str(rc), "GITHUB_REPOSITORY": "o/r"}
-            r = subprocess.run(["bash", self.SCRIPT, self.SHA if sha is None else sha], capture_output=True,
-                               text=True, env=env)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            return r.stdout.strip()
+    def test_api_responses(self):
+        verification = {"verified": True, "reason": "valid"}
+        identity = {"name": "GitHub", "email": WebMergeHead.WEB[1]}
+        commit = {"verification": verification, "committer": identity}
+        good = {"sha": self.SHA, "commit": commit, "committer": {"login": "web-flow"}, "parents": [{}, {}]}
 
-    def test_verified_web_merge_prints_the_sha(self):
-        web = "noreply" + "@" + "github.com"
-        self.assertEqual(self.run_with(f"{self.SHA} true valid GitHub {web} 2"), self.SHA)
+        def verified(**changes):
+            return {**good, "commit": {**commit, "verification": {**verification, **changes}}}
 
-    def test_anything_else_prints_nothing(self):
-        web = "noreply" + "@" + "github.com"
-        for label, reply, rc in [
-            ("unverified", f"{self.SHA} false unsigned GitHub {web} 2", 0),
-            ("bad signature reason", f"{self.SHA} true invalid GitHub {web} 2", 0),
-            ("another committer", f"{self.SHA} true valid Someone {web} 2", 0),
-            ("one parent", f"{self.SHA} true valid GitHub {web} 1", 0),
-            ("another sha in the reply", "b" * 40 + f" true valid GitHub {web} 2", 0),
-            ("API error", f"{self.SHA} true valid GitHub {web} 2", 1),
-            ("empty reply", "", 0),
-        ]:
-            with self.subTest(label):
-                self.assertEqual(self.run_with(reply, rc), "")
-        self.assertEqual(self.run_with("x", sha="not-a-sha"), "")
+        def committer(**changes):
+            return {**good, "commit": {**commit, "committer": {**identity, **changes}}}
+
+        cases = [
+            ("good", good),
+            ("string", verified(verified="true")),
+            ("false", verified(verified=False)),
+            ("null", verified(verified=None)),
+            ("missing verification", {**good, "commit": {"committer": identity}}),
+            ("invalid reason", verified(reason="invalid")),
+            ("HTML", "<html>error</html>"),
+            ("empty", ""),
+            ("multiple records", json.dumps(good) + "\n{}"),
+            ("rate limit", {"message": "API rate limit exceeded"}),
+            ("gh failure", good),
+            ("one parent", {**good, "parents": [{}]}),
+            ("three parents", {**good, "parents": [{}, {}, {}]}),
+            ("string parents", {**good, "parents": "ab"}),
+            ("object parents", {**good, "parents": {"a": {}, "b": {}}}),
+            ("wrong name", committer(name="Someone")),
+            ("wrong email", committer(email=WebMergeHead.QUIET)),
+            ("wrong login", {**good, "committer": {"login": "someone"}}),
+            ("sha mismatch", {**good, "sha": "b" * 40}),
+            ("short sha", good),
+            ("nonhex sha", good),
+        ]
+        for label, reply in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as d:
+                sha = {"short sha": "a", "nonhex sha": "x" * 40}.get(label, self.SHA)
+                fake = os.path.join(d, "gh")
+                with open(fake, "w") as f:
+                    f.write("""#!/bin/sh
+echo called >> calls
+[ "$#" = 2 ] && [ "$1" = api ] && [ "$2" = "repos/o/r/commits/$EXPECTED" ] || exit 2
+echo valid >> calls
+cat response
+exit "$FAKE_RC"
+""")
+                os.chmod(fake, 0o755)
+                with open(os.path.join(d, "response"), "w") as f:
+                    f.write(reply if isinstance(reply, str) else json.dumps(reply))
+                env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"], "EXPECTED": self.SHA,
+                       "FAKE_RC": "1" if label == "gh failure" else "0", "GITHUB_REPOSITORY": "o/r"}
+                r = subprocess.run(["bash", self.SCRIPT, sha], capture_output=True, text=True, cwd=d, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, self.SHA + "\n" if label == "good" else "")
+                calls = os.path.join(d, "calls")
+                if sha == self.SHA:
+                    with open(calls) as f:
+                        self.assertEqual(f.read().splitlines(), ["called", "valid"])
+                else:
+                    self.assertFalse(os.path.exists(calls))
 
 
 class ForkCheck(unittest.TestCase):

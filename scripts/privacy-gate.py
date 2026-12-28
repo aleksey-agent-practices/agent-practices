@@ -329,7 +329,9 @@ def main(argv):
             committer = f"{cn} <{ce}>"
             findings += scan_text(f"commit {sha[:12]}", f"author: {author}\ncommitter: {committer}\n{body}",
                                   deny, commit=True)
-            numstat = subprocess.run(["git", "-C", root, "show", "--format=", "--numstat", "--no-renames", "-z",
+            # Combined diffs omit changes inherited from the topic. Scan what landed on the base branch.
+            show = ["git", "-C", root, "show", "--diff-merges=first-parent", "--format=", "--no-renames"]
+            numstat = subprocess.run([*show, "--numstat", "-z",
                                       "--diff-filter=d", sha], capture_output=True, check=True).stdout
             binary_paths = []
             for rec in numstat.split(b"\0"):
@@ -339,7 +341,7 @@ def main(argv):
             for bpath in binary_paths:
                 data, problem = blob(root, f"{sha}:{bpath}")
                 scan_data(f"commit {sha[:12]} {bpath}", *(examine(data) if data is not None else (None, True, problem)))
-            diff = subprocess.run(["git", "-C", root, "show", "--format=", "--unified=0", "--no-color", "--no-renames",
+            diff = subprocess.run([*show, "--unified=0", "--no-color",
                                    "--diff-filter=d", sha], capture_output=True, check=True).stdout
             # A file starts at "diff --git"; its "+++" header comes before the first "@@" hunk. Inside a hunk
             # every line starting with "+" is added content, even one that itself starts with "++ ".
