@@ -419,7 +419,7 @@ class WebMergeHead(unittest.TestCase):
     QUIET = "noreply" + "@" + "example.com"
 
     def build(self, d, author_name="t", author_email=None, committer=None, merge=True,
-              message="Merge pull request #1", added=None):
+              message="Merge pull request #1", added=None, octopus=False, earlier_email=None):
         author_email = PLANTED["email"].split()[-1] if author_email is None else author_email
         cn, ce = committer or self.WEB
         base = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": self.QUIET,
@@ -429,6 +429,12 @@ class WebMergeHead(unittest.TestCase):
         sh("commit", "-q", "--allow-empty", "-m", "base")
         env = {**os.environ, "GIT_AUTHOR_NAME": author_name, "GIT_AUTHOR_EMAIL": author_email,
                "GIT_COMMITTER_NAME": cn, "GIT_COMMITTER_EMAIL": ce}
+        if earlier_email is not None:
+            sh("checkout", "-q", "-b", "earlier")
+            sh("commit", "-q", "--allow-empty", "-m", "earlier work")
+            sh("checkout", "-q", "main")
+            sh("merge", "-q", "--no-ff", "-m", "Earlier merge", "earlier",
+               env={**env, "GIT_AUTHOR_EMAIL": earlier_email})
         if merge:
             sh("checkout", "-q", "-b", "topic")
             if added is not None:
@@ -437,7 +443,13 @@ class WebMergeHead(unittest.TestCase):
                 sh("add", "work.txt")
             sh("commit", "-q", "--allow-empty", "-m", "work")
             sh("checkout", "-q", "main")
-            sh("merge", "-q", "--no-ff", "-m", message, "topic", env=env)
+            topics = ["topic"]
+            if octopus:
+                sh("checkout", "-q", "-b", "second")
+                sh("commit", "-q", "--allow-empty", "-m", "second topic")
+                sh("checkout", "-q", "main")
+                topics.append("second")
+            sh("merge", "-q", "--no-ff", "-m", message, *topics, env=env)
         else:
             sh("commit", "-q", "--allow-empty", "-m", message, env=env)
         return subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True,
@@ -450,6 +462,7 @@ class WebMergeHead(unittest.TestCase):
             ("same commit, no flag", {}, False, 1),
             ("GitHub name, other committer email", {"committer": ("GitHub", self.QUIET)}, True, 1),
             ("other committer name, GitHub email", {"committer": ("Someone", self.WEB[1])}, True, 1),
+            ("octopus web merge", {"octopus": True}, True, 1),
             ("single parent (rebase, fast-forward or direct push)", {"merge": False}, True, 1),
             ("an email inside the author name", {"author_name": "Ann " + real, "author_email": self.QUIET}, True, 1),
             ("a deny-list word in the author name", {"author_name": "Ann " + WORD}, True, 1),
@@ -466,6 +479,10 @@ class WebMergeHead(unittest.TestCase):
                 deny = self.WEB[1] if label == "web address in body" else WORD
                 r = gate("--commits", "HEAD^!", os.path.join(d, ".git", "HEAD"), *extra, cwd=d,
                          denylist_value=deny)
+                if kw.get("octopus"):
+                    parents = subprocess.check_output(["git", "-C", d, "show", "-s", "--format=%P", head])
+                    self.assertEqual(len(parents.split()), 3)
+                    self.assertIn(f"commit {head[:12]}:1: email", r.stdout)
                 if label == "added email":
                     self.assertIn(f"commit {head[:12]} work.txt (added lines):1: email", r.stdout)
                 if label == "web address in body":
@@ -476,6 +493,20 @@ class WebMergeHead(unittest.TestCase):
                     self.assertNotIn(f"commit {head[:12]}:1: email", r.stdout)
                 self.assertEqual(r.returncode, want, f"{label}:\n{r.stdout}{r.stderr}")
                 self.assertNotIn("Traceback", r.stderr)
+
+        # Keep the flagged head sensitive in both runs. Only the earlier author's address changes.
+        for earlier_email in (real, self.QUIET):
+            with self.subTest("two web merges", clean=earlier_email == self.QUIET), tempfile.TemporaryDirectory() as d:
+                head = self.build(d, earlier_email=earlier_email)
+                earlier = subprocess.check_output(["git", "-C", d, "rev-parse", "HEAD^1"], text=True).strip()
+                r = gate("--commits", "HEAD~2..HEAD", os.path.join(d, ".git", "HEAD"),
+                         "--web-merge-head", head, cwd=d)
+                self.assertNotIn(f"commit {head[:12]}:1: email", r.stdout)
+                if earlier_email == real:
+                    self.assertIn(f"commit {earlier[:12]}:1: email", r.stdout)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_flag_for_another_sha_exempts_nothing(self):
         with tempfile.TemporaryDirectory() as d:
