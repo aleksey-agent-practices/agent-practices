@@ -1,7 +1,7 @@
 # Agent-first: the human gets only what must stay human
 
 - **Date:** 2026-12-27
-- **Status:** in use since 2026-12-27; the outcome is not measured yet (see Evidence)
+- **Status:** practice notes, not a security control; parts are built (see the last section)
 - **Source:** original to this repository (written for it, not adapted), from a weekly audit of a human approval queue
 - **Licence:** MIT (this repository)
 
@@ -78,3 +78,22 @@ estimate, not a result: the week after is not measured yet. Step 5 below re-coun
 3. Start an access manifest with a weekly grant session.
 4. Propose standing permissions one at a time, each with its five parts. The human approves each one.
 5. Re-count the open asks by reason once a week, and compare with the baseline.
+
+## Practice notes, not a security control
+
+This page describes a way of working. It is not a security control, and copying it does not make a setup safe.
+The rules above are guidance for agents and the people who run them; only the parts listed as built are enforced
+by code, and even those check the form of an ask, not whether its claim is true. Use your platform's own access
+controls (roles, scoped tokens, branch rules, protected environments) for anything that must not happen.
+
+**What is built and tested in the setup this comes from:**
+- the reason-format hook: it refuses an ask with no reason in the fixed form, fails closed on an item it cannot
+  read, and accepts a `Grant` id only from the manifest's keeper. It has unit tests and was replayed on about two
+  thousand real past commands before each change;
+- the queue watcher: it nudges every open item that fails the same check, and items whose answer is recorded but
+  which are still open. It has unit tests.
+
+**What is a practice only (not enforced by any check):** the weekly grant session and per-entry answers, grant
+expiry and rotation, the secret store, browser-profile limits, and "agents never do a must-stay-human item
+without a go" (other guards in that setup refuse some such actions, such as merges and production deploys, but
+this practice adds no check of its own).

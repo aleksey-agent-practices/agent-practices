@@ -1,7 +1,7 @@
 # A go counts only in the thread where the human typed it
 
 - **Date:** 2026-12-27
-- **Status:** in use since 2026-12-27; the outcome is not measured yet (see Evidence)
+- **Status:** practice notes, not a security control; only the answer-on-the-item part is built (see the last section)
 - **Source:** original to this repository, from a multi-agent setup where one coordinator relays to working agents
 - **Licence:** MIT (this repository)
 
@@ -34,8 +34,7 @@ checks all of these, and asks the human again in its own session if any fails:
    A go older than the session's working day, or older than a limit the ask stated, has expired.
 4. **That it is unused.** One go allows one action, once. A second merge or a retry after a failure needs a new go.
 
-A helper that does this lookup is the planned deterministic form, and it has no test yet; until then the rule is
-written down and reviewed.
+A helper that does this lookup is planned, not built (see the last section).
 
 ## Evidence it worked
 
@@ -46,6 +45,22 @@ the request itself. This is one case, not a measurement; relayed gos per week ar
 ## How to adopt it
 
 1. Add the rule to the agents' shared instructions.
-2. Give every session one way to read its own prompt history.
+2. Prefer approvals the platform records on the item (only the person's app writes the answer); where a go must
+   come from chat, give each session one way to read only its own human-typed turns.
 3. Make every ask for a go name the one action and the target's state.
 4. Make owner-only actions run the four checks first.
+
+## Practice notes, not a security control
+
+This page describes a way of working. It is not a security control. The four checks above are what an agent
+should do; none of them is enforced by code in the setup this comes from, and nothing there records a used or
+expired go.
+
+**What is built and tested there:** an approval queue where only the person's own app writes the answer to an
+item, and agents cannot set it. The agent that filed the item reads the answer from the item itself, re-reads the
+target and does that one option. That binds one answer to one item; it does not check expiry, and it does not
+stop an agent that ignores the answer.
+
+**What is a practice only:** reading a go from prompt history, expiry, single use, withdrawal and the
+interactive confirmation. A deterministic go-check is planned, not built. Where approvals matter, prefer an
+answer the platform records on the item over a go found in chat.
