@@ -410,6 +410,47 @@ class PlantedCases(unittest.TestCase):
                     self.assertNotIn("Traceback", r.stderr)
 
 
+class WebMergeHead(unittest.TestCase):
+    """A web merge copies the merging person's email into the author line; only GitHub's own commit for this push
+    (--web-merge-head, committed by GitHub's web-flow identity) skips that one email, and nothing else."""
+
+    def commit(self, d, msg, author_email, committer="GitHub", committer_email="noreply" + "@" + "github.com",
+               author_name="t", merge_of=None):
+        env = {**os.environ, "GIT_AUTHOR_NAME": author_name, "GIT_AUTHOR_EMAIL": author_email,
+               "GIT_COMMITTER_NAME": committer, "GIT_COMMITTER_EMAIL": committer_email}
+        if merge_of:
+            subprocess.run(["git", "-C", d, "merge", "-q", "--no-ff", "-m", msg, merge_of], check=True, env=env,
+                           capture_output=True)
+        else:
+            subprocess.run(["git", "-C", d, "commit", "-q", "--allow-empty", "-m", msg], check=True, env=env)
+        return subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def test_only_githubs_own_head_skips_the_author_email(self):
+        real = PLANTED["email"].split()[-1]
+        quiet = "noreply" + "@" + "example.com"
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "-C", d, "init", "-q", "-b", "main"], check=True)
+            self.commit(d, "base", quiet, "t", quiet)
+            subprocess.run(["git", "-C", d, "checkout", "-q", "-b", "topic"], check=True)
+            self.commit(d, "work", quiet, "t", quiet)
+            subprocess.run(["git", "-C", d, "checkout", "-q", "main"], check=True)
+            head = self.commit(d, "Merge pull request #1", real, merge_of="topic")
+
+            def run(*a):
+                return gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), *a, cwd=d).returncode
+
+            self.assertEqual(run("--web-merge-head", head), 0)        # GitHub's own merge: passes
+            self.assertEqual(run(), 1)                                # no flag: still flagged
+            self.assertEqual(run("--web-merge-head", "0" * 40), 1)    # another sha: flagged
+            other = self.commit(d, "not a web merge", real, "t", quiet)
+            self.assertEqual(run("--web-merge-head", other), 1)       # committer is not GitHub: flagged
+            named = self.commit(d, "Merge pull request #2", real, author_name="Ann " + WORD)
+            self.assertEqual(run("--web-merge-head", named), 1)       # the author name is still scanned
+            body = self.commit(d, "Merge from " + real, quiet)
+            self.assertEqual(run("--web-merge-head", body), 1)        # the message is still scanned
+
+
 class ForkCheck(unittest.TestCase):
     """scripts/check-fork-pr.sh runs main's gate over a fork's commits; nothing from the fork is executed."""
 

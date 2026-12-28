@@ -16,6 +16,10 @@ It fails (exit 1) on:
   id           agent-tool object ids: a short type prefix (thread, project, host, section, environment,
                message), an underscore, and a random lower-case id with at least one digit
   denylist     every line of the deny list, case-insensitive, at word boundaries
+The commit that GitHub made for this push (--web-merge-head, the workflow's github.sha, which a pull request
+cannot choose) keeps its author email out of the scan when its committer is exactly GitHub's web-flow identity:
+a web merge copies the merging person's account email there. Its message, author name and added lines are
+still scanned, and every other commit is scanned in full.
 In commit messages, no-reply addresses (a noreply local part, or the users.noreply.github.com domain) are allowed: trailers such
 as Co-Authored-By use them, and they exist to be public. The deny list still applies to them.
 
@@ -74,6 +78,7 @@ ID = re.compile(r"(?<![A-Za-z0-9])(?:thr|proj|host|sec|env|msg)_(?=[a-z]*[0-9])[
 HOME = re.compile(r"(?:/home/|/Users/|[A-Za-z]:\\\\?Users\\\\?)(?!<)[A-Za-z0-9._-]+")
 MAX_FILE = 20_000_000
 # In commit messages only: no-reply addresses (Co-Authored-By trailers) exist to be public.
+WEB_COMMITTER = "GitHub <" + "noreply" + "@" + "github.com>"  # GitHub's web-flow identity on web merges
 NOREPLY = re.compile(r"^(?:noreply@[A-Za-z0-9.-]+|[A-Za-z0-9._%+-]+@users\.noreply\.github\.com)$", re.IGNORECASE)
 
 
@@ -251,6 +256,9 @@ def main(argv):
     ap.add_argument("--staged", action="store_true", help="scan staged content (for a pre-commit hook)")
     ap.add_argument("--commits", metavar="RANGE", help="also scan the commit messages in this git range")
     ap.add_argument("--denylist", metavar="FILE", help="deny list file (default: <repo>/.privacy-denylist)")
+    ap.add_argument("--web-merge-head", metavar="SHA",
+                    help="the commit GitHub made for this push (github.sha): its author email is not scanned when "
+                         "its committer is GitHub's web-flow identity")
     ap.add_argument("--allow-missing-denylist", action="store_true",
                     help="with no deny list, run the built-in rules and print a notice instead of failing")
     ap.add_argument("--no-denylist", action="store_true",
@@ -312,6 +320,8 @@ def main(argv):
         for sha, author, committer, body in zip(log[0::4], log[1::4], log[2::4], log[3::4]):
             sha = sha.strip()
             scanned += 1
+            if args.web_merge_head and sha == args.web_merge_head.strip() and committer == WEB_COMMITTER:
+                author = EMAIL.sub("<web-merge author email, not scanned>", author)
             findings += scan_text(f"commit {sha[:12]}", f"author: {author}\ncommitter: {committer}\n{body}",
                                   deny, commit=True)
             numstat = subprocess.run(["git", "-C", root, "show", "--format=", "--numstat", "--no-renames", "-z",
