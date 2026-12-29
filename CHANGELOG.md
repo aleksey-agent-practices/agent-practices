@@ -6,8 +6,9 @@
 
 - Practices: agent-first (the human gets only one-time grants and a closed list of must-stay-human items), and
   a go counts only in the thread where it was typed. Both are practice notes: nothing on them is built in this repo.
-- `scripts/practice-claims.py` (CI step "Practice claims"): a "practice notes" page may claim something is built
-  only with a file and a test in this repo, may not use guarantee words, and a new page has to be practice notes.
+- `scripts/practice-claims.py` (CI step "Practice claims"): a tripwire, not complete and not a security control.
+  It flags a built claim without an existing file and test in this repo, listed guarantee words on a "practice
+  notes" page, and "in use" on a new page; it fails on no pages, an open code fence or a path outside the repo.
 
 ### Changed
 

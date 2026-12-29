@@ -47,7 +47,7 @@ Every new ask names its reason in a fixed form:
 - or `Grant (<id>): <what it unlocks>`, where the id names a manifest entry, filed only by the agent that keeps the
   manifest.
 
-The setup this comes from checks that form with a pre-tool-use hook and a queue watcher (see the last section;
+The setup this comes from reports checking that form with a pre-tool-use hook and a queue watcher (see the last section;
 neither is in this repository). A form check reads the shape of an ask, not its truth: a wrong class still has the
 right shape. Reviewers and the weekly re-count look for wrong classes, and a wrong class found twice becomes a new
 rule in the form check.

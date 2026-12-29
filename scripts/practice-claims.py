@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Check that practice pages do not claim more than this repository shows. Python stdlib only.
+"""A tripwire for practice pages that claim more than this repository shows. Python stdlib only.
+
+It catches the listed shapes below, and it is not complete: a page can claim "built" or "guaranteed" in words or
+shapes the list does not have. It is a wording check, not a security control, and a reviewer still reads every page.
 
     python3 -I scripts/practice-claims.py            # checks practices/*.md, exit 1 on any finding
 
-Rules, for every page in practices/ except README.md:
+Tripwires, for every page in practices/ except README.md:
 - Its Status line is "in use" only if the page is on IN_USE below (pages whose code ships in this repo).
   Every other page must say "practice notes", so a new page cannot opt out by leaving the status out.
 - On a "practice notes" page, a section whose heading (or bold label on its own line) names "built" or "tested" is a built claim. Each of
@@ -12,7 +15,8 @@ Rules, for every page in practices/ except README.md:
 - Outside such a section, a "practice notes" page may not use guarantee words (cannot, controls what,
   no ... can, guarantee, enforce, covers, ensures, prevents, blocks, impossible). Only "not enforced"
   and "not a security control" are allowed, so the page can say what it is not.
-It checks the wording and the cited paths, not whether the code does what the page says: a reviewer still reads it.
+It checks the wording and that cited paths exist, not whether the cited code does what the page says.
+It fails closed: no pages to check, a code fence left open, or a cited path outside the repository is a finding.
 """
 import os
 import re
@@ -31,15 +35,20 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 BUILT = re.compile(r"\b(built|tested)\b", re.I)
 BULLET = re.compile(r"^\s*[-*]\s+")
 CODE_PATH = re.compile(r"`([\w./-]+\.(?:py|sh|js|mjs|json|ya?ml))`")
-TEST_REF = re.compile(r"`(tests/[\w/-]+\.py)::(\w+)\.(test_\w+)`")
+TEST_REF = re.compile(r"`([\w./-]*tests/[\w./-]+\.py)::(\w+)\.(test_\w+)`")
 ALLOWED = re.compile(r"\bnot enforced\b|\bnot a security control\b", re.I)
 GUARANTEE = re.compile(
     r"\bcan ?not\b|\bcan't\b|\bcontrols? what\b|\bno\s+(?:[\w-]+\s+){0,4}can\b|\bguarantee\w*|\benforc\w*"
     r"|\bcovers?\b|\bensures?\b|\bprevents?\b|\bblocks?\b|\bimpossible\b", re.I)
 
 
+class OpenFence(ValueError):
+    pass
+
+
 def blocks(text):
-    """Yield (heading or None, [lines]) for each section, fenced code dropped. Bullets continue on indented lines."""
+    """Yield (heading or None, [lines]) for each section, fenced code dropped. Bullets continue on indented lines.
+    Raises OpenFence at the end when a fence is never closed (it would hide the rest of the page)."""
     heading, lines, fence = None, [], False
     for line in text.splitlines():
         if FENCE.match(line):
@@ -59,6 +68,17 @@ def blocks(text):
         else:
             lines.append(line)
     yield heading, lines
+    if fence:
+        raise OpenFence()
+
+
+def in_repo(path):
+    """True only for a plain relative path to a file inside the repository (no "..", no "./", not absolute)."""
+    parts = path.split("/")
+    if path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        return False
+    full = os.path.realpath(os.path.join(ROOT, path))
+    return full.startswith(os.path.realpath(ROOT) + os.sep) and os.path.isfile(full)
 
 
 def bullets(lines):
@@ -76,13 +96,15 @@ def bullets(lines):
 
 
 def has_test(path, cls, name):
+    if not in_repo(path):
+        return False
     try:
         with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
             src = fh.read()
     except OSError:
         return False
     m = re.search(r"^class %s\b.*?(?=^class |\Z)" % re.escape(cls), src, re.M | re.S)
-    return bool(m and re.search(r"^\s+def %s\(" % re.escape(name), m.group(0), re.M))
+    return bool(m and re.search(r"^    def %s\(" % re.escape(name), m.group(0), re.M))  # a method, not a nested def
 
 
 def check_page(name, text):
@@ -96,7 +118,11 @@ def check_page(name, text):
             return found
     elif not status.startswith("practice notes"):
         found.append("%s: only pages on IN_USE may say 'in use'; this page must say 'practice notes'" % name)
-    for heading, lines in blocks(text):
+    try:
+        sections = list(blocks(text))
+    except OpenFence:
+        return found + ["%s: a code fence is never closed" % name]
+    for heading, lines in sections:
         if heading and BUILT.search(heading) and not re.search(r"\bnot\b", heading, re.I):
             items = bullets(lines)
             if not items:
@@ -104,12 +130,12 @@ def check_page(name, text):
             for b in items:
                 paths = [p for p in CODE_PATH.findall(b) if not p.startswith("tests/")]
                 tests = TEST_REF.findall(b)
-                if not paths or not all(os.path.isfile(os.path.join(ROOT, p)) for p in paths):
+                if not paths or not all(in_repo(p) for p in paths):
                     found.append("%s: built claim cites no file in this repo: %s" % (name, b[:80]))
                 if not tests or not all(has_test(*t) for t in tests):
                     found.append("%s: built claim cites no test in this repo: %s" % (name, b[:80]))
             continue
-        for i, line in enumerate(lines):
+        for line in [heading or ""] + lines:
             for w in GUARANTEE.finditer(ALLOWED.sub(lambda x: " " * len(x.group(0)), line)):
                 found.append("%s: guarantee word '%s' outside a built section (%s)"
                              % (name, w.group(0), (heading or "top")[:40]))
@@ -120,7 +146,7 @@ def main(argv):
     folder = os.path.join(ROOT, "practices")
     pages = argv[1:] or sorted(os.path.join(folder, f) for f in os.listdir(folder)
                                if f.endswith(".md") and f != "README.md")
-    found = []
+    found = [] if pages else ["no practice pages found to check"]
     for p in pages:
         with open(p, encoding="utf-8") as fh:
             found += check_page(os.path.basename(p), fh.read())

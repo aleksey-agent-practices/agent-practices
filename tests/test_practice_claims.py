@@ -1,8 +1,11 @@
 """scripts/practice-claims.py: practice pages claim only what this repository shows."""
+import contextlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -85,6 +88,53 @@ class PracticeClaims(unittest.TestCase):
             f = check(HEAD % status)
             self.assertTrue(any("must say 'practice notes'" in x for x in f), (status, f))
         self.assertTrue(check("# No status line\n\nIt cannot fail.\n"))
+
+    def test_main_exits_nonzero_on_a_failing_page(self):
+        with tempfile.TemporaryDirectory() as d:
+            page = os.path.join(d, "bad.md")
+            with open(page, "w", encoding="utf-8") as fh:
+                fh.write(NOTES + "Agents cannot set it.\n")
+            r = subprocess.run([sys.executable, "-I", SCRIPT, page], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("FAIL 1 finding", r.stdout)
+
+    def test_no_pages_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = pc.ROOT
+            try:
+                pc.ROOT = d
+                os.makedirs(os.path.join(d, "practices"))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = pc.main(["practice-claims.py"])
+            finally:
+                pc.ROOT = old
+        self.assertEqual(code, 1)
+        self.assertIn("no practice pages", out.getvalue())
+
+    def test_an_open_fence_fails_closed(self):
+        f = check(NOTES + "```\nit cannot be set, and nothing after this is read\n")
+        self.assertTrue(any("never closed" in x for x in f), f)
+
+    def test_paths_outside_the_repo_fail(self):
+        for bullet in ("- `../agent-practices/hooks/prod_guard.py`, `tests/test_hooks.py::ProdGuard.test_deny_mode`",
+                       "- `./hooks/prod_guard.py`, `tests/test_hooks.py::ProdGuard.test_deny_mode`",
+                       "- `hooks/prod_guard.py`, `./tests/test_hooks.py::ProdGuard.test_deny_mode`",
+                       "- `hooks/prod_guard.py`, `tests/../tests/test_hooks.py::ProdGuard.test_deny_mode`"):
+            f = check(NOTES + "## Built and tested\n\n%s\n" % bullet)
+            self.assertTrue(any("cites no" in x for x in f), (bullet, f))
+
+    def test_a_nested_def_is_not_a_test(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=os.path.join(ROOT, "tests"), delete=False) as fh:
+            fh.write("class Fake:\n    def helper(self):\n        def test_nested():\n            pass\n")
+        try:
+            rel = "tests/" + os.path.basename(fh.name)
+            self.assertFalse(pc.has_test(rel, "Fake", "test_nested"))
+        finally:
+            os.unlink(fh.name)
+
+    def test_guarantee_words_in_a_heading_fail(self):
+        f = check(NOTES + "## Agents cannot set it\n\nText.\n")
+        self.assertTrue(any("guarantee word" in x for x in f), f)
 
     def test_an_in_use_page_is_not_word_checked(self):
         self.assertEqual(check(HEAD % "in use" + "It blocks the push.\n", "privacy-gate.md"), [])
