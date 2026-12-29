@@ -5,7 +5,9 @@
 ### Added
 
 - Practices: agent-first (the human gets only one-time grants and a closed list of must-stay-human items), and
-  a go counts only in the thread where it was typed.
+  a go counts only in the thread where it was typed. Both are practice notes: nothing on them is built in this repo.
+- `scripts/practice-claims.py` (CI step "Practice claims"): a "practice notes" page may claim something is built
+  only with a file and a test in this repo, may not use guarantee words, and a new page has to be practice notes.
 
 ### Changed
 

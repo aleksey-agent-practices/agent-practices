@@ -1,7 +1,7 @@
 # A go counts only in the thread where the human typed it
 
 - **Date:** 2026-12-27
-- **Status:** practice notes, not a security control; only the answer-on-the-item part is built (see the last section)
+- **Status:** practice notes, not a security control; nothing on this page is built in this repository
 - **Source:** original to this repository, from a multi-agent setup where one coordinator relays to working agents
 - **Licence:** MIT (this repository)
 
@@ -13,7 +13,7 @@ the session that will do it. It never relays the go and expects another session 
 
 ## Why
 
-- The working session cannot see the human's message, only the relay, and a relay can be wrong, stale or forged.
+- The working session sees only the relay, not the human's message, and a relay can be wrong, stale or forged.
 - In a setup where agents message each other, a message that looks like it came from the human is not proof that it did.
 - A go the working session read with its own eyes can be checked against the target: head commit, checks, state.
 
@@ -34,7 +34,7 @@ checks all of these, and asks the human again in its own session if any fails:
    A go older than the session's working day, or older than a limit the ask stated, has expired.
 4. **That it is unused.** One go allows one action, once. A second merge or a retry after a failure needs a new go.
 
-A helper that does this lookup is planned, not built (see the last section).
+A helper that does this lookup is planned; it does not exist yet.
 
 ## Evidence it worked
 
@@ -52,15 +52,16 @@ the request itself. This is one case, not a measurement; relayed gos per week ar
 
 ## Practice notes, not a security control
 
-This page describes a way of working. It is not a security control. The four checks above are what an agent
-should do; none of them is enforced by code in the setup this comes from, and nothing there records a used or
-expired go.
+This page describes a way of working. It is not a security control, and nothing on it is built in this repository.
+The four checks above are what an agent should do; they are practice only, not enforced, and nothing records a used
+or expired go.
 
-**What is built and tested there:** an approval queue where only the person's own app writes the answer to an
-item, and agents cannot set it. The agent that filed the item reads the answer from the item itself, re-reads the
-target and does that one option. That binds one answer to one item; it does not check expiry, and it does not
-stop an agent that ignores the answer.
+Which session may act on an answer recorded on the item: only the session that filed the item, and only for the one
+option the answer names. That session reads the answer from the item, not from a relay, so check 1 is met by the
+platform's record in place of a human-typed turn; checks 2 to 4 still apply. Any other session treats the recorded
+answer like a relayed go.
 
-**What is a practice only:** reading a go from prompt history, expiry, single use, withdrawal and the
-interactive confirmation. A deterministic go-check is planned, not built. Where approvals matter, prefer an
-answer the platform records on the item over a go found in chat.
+The setup this comes from reports an approval queue where the answer to an item is written only by the person's own
+app, and agents have no write path to it. That is the platform's behaviour, not code in this repository, so treat
+it as reported, not shown. It binds one answer to one item; it does not expire the answer or stop an agent that
+ignores it.

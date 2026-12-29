@@ -1,0 +1,94 @@
+"""scripts/practice-claims.py: practice pages claim only what this repository shows."""
+import importlib.util
+import os
+import subprocess
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "scripts", "practice-claims.py")
+spec = importlib.util.spec_from_file_location("practice_claims", SCRIPT)
+pc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pc)
+
+HEAD = "# A page\n\n- **Date:** 2026-12-29\n- **Status:** %s\n\n## What it is\n\nA way of working.\n\n"
+NOTES = HEAD % "practice notes, not a security control"
+REAL = "`hooks/prod_guard.py`, tested by `tests/test_hooks.py::ProdGuard.test_deny_mode`"
+
+
+def check(text, name="new-page.md"):
+    return pc.check_page(name, text)
+
+
+class PracticeClaims(unittest.TestCase):
+    def test_repo_pages_pass(self):
+        r = subprocess.run([sys.executable, "-I", SCRIPT], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("practice-claims: OK", r.stdout)
+
+    def test_the_two_agent_pages_are_practice_notes(self):
+        for name in ("agent-first.md", "go-in-its-own-thread.md"):
+            self.assertNotIn(name, pc.IN_USE)
+            with open(os.path.join(ROOT, "practices", name), encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertEqual(check(text, name), [])
+            self.assertIn("**Status:** practice notes", text)
+
+    def test_built_claim_with_a_real_file_and_test_passes(self):
+        self.assertEqual(check(NOTES + "## Built and tested\n\n- the prod guard: %s\n" % REAL), [])
+
+    def test_built_claim_without_a_file_fails(self):
+        f = check(NOTES + "## Built and tested\n\n- a hook, tested by `tests/test_hooks.py::ProdGuard.test_deny_mode`\n")
+        self.assertTrue(any("cites no file" in x for x in f), f)
+
+    def test_built_claim_with_a_missing_file_fails(self):
+        f = check(NOTES + "## Built\n\n- `hooks/nothing_here.py`, tested by "
+                  "`tests/test_hooks.py::ProdGuard.test_deny_mode`\n")
+        self.assertTrue(any("cites no file" in x for x in f), f)
+
+    def test_built_claim_without_a_test_or_with_a_missing_test_fails(self):
+        for bullet in ("- `hooks/prod_guard.py` has unit tests",
+                       "- `hooks/prod_guard.py`, `tests/test_hooks.py::ProdGuard.test_no_such_test`",
+                       "- `hooks/prod_guard.py`, `tests/test_hooks.py::NoSuchClass.test_deny_mode`"):
+            f = check(NOTES + "## Built and tested\n\n%s\n" % bullet)
+            self.assertTrue(any("cites no test" in x for x in f), (bullet, f))
+
+    def test_built_bold_label_counts_as_a_built_section(self):
+        f = check(NOTES + "**What is built and tested here:**\n- a reason hook with unit tests\n")
+        self.assertTrue(any("cites no file" in x for x in f), f)
+
+    def test_built_inline_bold_label_counts_too(self):
+        f = check(NOTES + "**What is built and tested there:** an approval queue where agents have no write path.\n")
+        self.assertTrue(any("cites no file" in x for x in f), f)
+        self.assertEqual(check(NOTES + "**Built here:** the prod guard: %s\n" % REAL), [])
+
+    def test_empty_built_section_fails(self):
+        f = check(NOTES + "## Built and tested\n\nThe hook and the watcher.\n")
+        self.assertTrue(any("lists nothing" in x for x in f), f)
+
+    def test_guarantee_words_fail_outside_a_built_section(self):
+        for line in ("Agents cannot set the answer.", "The list controls what agents may do.",
+                     "No grant and no standing permission can unlock it.", "The hook enforces the form.",
+                     "The watcher covers the rest.", "It ensures safety.", "It prevents merges.",
+                     "It blocks the push.", "We guarantee it.", "Bypass is impossible.", "It can't be set."):
+            f = check(NOTES + line + "\n")
+            self.assertTrue(any("guarantee word" in x for x in f), (line, f))
+
+    def test_saying_what_it_is_not_is_allowed(self):
+        self.assertEqual(check(NOTES + "This is practice only, not enforced. It is not a security control.\n"), [])
+
+    def test_fenced_code_is_ignored(self):
+        self.assertEqual(check(NOTES + "```\nit cannot be set\n```\n"), [])
+
+    def test_a_new_page_cannot_opt_out_by_status(self):
+        for status in ("in use", "built", ""):
+            f = check(HEAD % status)
+            self.assertTrue(any("must say 'practice notes'" in x for x in f), (status, f))
+        self.assertTrue(check("# No status line\n\nIt cannot fail.\n"))
+
+    def test_an_in_use_page_is_not_word_checked(self):
+        self.assertEqual(check(HEAD % "in use" + "It blocks the push.\n", "privacy-gate.md"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
