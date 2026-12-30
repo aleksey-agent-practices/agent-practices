@@ -18,6 +18,7 @@ Tripwires, for every page in practices/ except README.md:
 It checks the wording and that cited paths exist, not whether the cited code does what the page says.
 It fails closed: no pages to check, a code fence left open, or a cited path outside the repository is a finding.
 """
+import ast
 import os
 import re
 import sys
@@ -31,7 +32,7 @@ IN_USE = {
 STATUS = re.compile(r"^- \*\*Status:\*\*\s*(.*)$", re.M)
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$|^\*\*([^*]+?)\*\*\s*$")  # a bold label on its own line counts too
 INLINE_LABEL = re.compile(r"^\*\*([^*]+?)\*\*\s*(\S.*)$")
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")  # CommonMark: a fence closes only with the same character, at least as long
 BUILT = re.compile(r"\b(built|tested)\b", re.I)
 BULLET = re.compile(r"^\s*[-*]\s+")
 CODE_PATH = re.compile(r"`([\w./-]+\.(?:py|sh|js|mjs|json|ya?ml))`")
@@ -49,10 +50,14 @@ class OpenFence(ValueError):
 def blocks(text):
     """Yield (heading or None, [lines]) for each section, fenced code dropped. Bullets continue on indented lines.
     Raises OpenFence at the end when a fence is never closed (it would hide the rest of the page)."""
-    heading, lines, fence = None, [], False
+    heading, lines, fence = None, [], None
     for line in text.splitlines():
-        if FENCE.match(line):
-            fence = not fence
+        f = FENCE.match(line)
+        if f and fence is None:
+            fence = f.group(1)
+            continue
+        if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) and not line.strip()[len(f.group(1)):].strip():
+            fence = None
             continue
         if fence:
             continue
@@ -68,7 +73,7 @@ def blocks(text):
         else:
             lines.append(line)
     yield heading, lines
-    if fence:
+    if fence is not None:
         raise OpenFence()
 
 
@@ -103,8 +108,13 @@ def has_test(path, cls, name):
             src = fh.read()
     except OSError:
         return False
-    m = re.search(r"^class %s\b.*?(?=^class |\Z)" % re.escape(cls), src, re.M | re.S)
-    return bool(m and re.search(r"^    def %s\(" % re.escape(name), m.group(0), re.M))  # a method, not a nested def
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return False
+    # a real method of a top-level class: not a nested def, and not text inside a docstring or string
+    return any(isinstance(c, ast.ClassDef) and c.name == cls and any(
+        isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name == name for f in c.body) for c in tree.body)
 
 
 def check_page(name, text):

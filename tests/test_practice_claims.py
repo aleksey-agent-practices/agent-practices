@@ -132,6 +132,34 @@ class PracticeClaims(unittest.TestCase):
         finally:
             os.unlink(fh.name)
 
+    def test_a_def_inside_a_docstring_is_not_a_test(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=os.path.join(ROOT, "tests"), delete=False) as fh:
+            fh.write('class Fake:\n    """\n    def test_doc(self):\n    """\n    def test_real(self):\n        pass\n')
+        try:
+            rel = "tests/" + os.path.basename(fh.name)
+            self.assertFalse(pc.has_test(rel, "Fake", "test_doc"))
+            self.assertTrue(pc.has_test(rel, "Fake", "test_real"))
+        finally:
+            os.unlink(fh.name)
+
+    def test_absolute_and_symlinked_paths_fail(self):
+        link = os.path.join(ROOT, "hooks", "zz-link-out.py")
+        os.symlink("/etc/hostname", link)
+        try:
+            for bullet in ("- `/etc/hostname.py`, `tests/test_hooks.py::ProdGuard.test_deny_mode`",
+                           "- `%s`, `tests/test_hooks.py::ProdGuard.test_deny_mode`" % os.path.join(ROOT, "hooks/prod_guard.py"),
+                           "- `hooks/zz-link-out.py`, `tests/test_hooks.py::ProdGuard.test_deny_mode`"):
+                f = check(NOTES + "## Built and tested\n\n%s\n" % bullet)
+                self.assertTrue(any("cites no file" in x for x in f), (bullet, f))
+        finally:
+            os.unlink(link)
+
+    def test_a_fence_closes_only_with_its_own_kind(self):
+        for opener, closer in (("```", "~~~"), ("````", "```"), ("~~~", "```")):
+            f = check(NOTES + "%s\ncode\n%s\nIt cannot be set.\n" % (opener, closer))
+            self.assertTrue(any("never closed" in x for x in f), (opener, closer, f))
+        self.assertEqual(check(NOTES + "````\ncode with ``` inside\n`````\n"), [])
+
     def test_guarantee_words_in_a_heading_fail(self):
         f = check(NOTES + "## Agents cannot set it\n\nText.\n")
         self.assertTrue(any("guarantee word" in x for x in f), f)
