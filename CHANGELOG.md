@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Practices: agent-first (the human gets only one-time grants and a closed list of must-stay-human items), and
+  a go counts only in the thread where it was typed. Both are practice notes: nothing on them is built in this repo.
+- `scripts/practice-claims.py` (CI step "Practice claims"): a tripwire, not complete and not a security control.
+  It flags a built claim without an existing file and test in this repo, listed guarantee words on a "practice
+  notes" page, and "in use" on a new page; it fails on no pages, an open code fence or a path outside the repo.
+
 ### Changed
 
 - CI: the pull_request_target jobs (deny list, forks) move to `.github/workflows/privacy-gate-target.yml` and
