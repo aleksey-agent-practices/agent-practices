@@ -143,16 +143,50 @@ class PracticeClaims(unittest.TestCase):
             os.unlink(fh.name)
 
     def test_absolute_and_symlinked_paths_fail(self):
-        link = os.path.join(ROOT, "hooks", "zz-link-out.py")
-        os.symlink("/etc/hostname", link)
+        with tempfile.TemporaryDirectory() as outside:
+            target = os.path.join(outside, "real.py")  # a real file outside the repo, so the link never dangles
+            with open(target, "w") as fh:
+                fh.write("x = 1\n")
+            link = os.path.join(ROOT, "hooks", "zz-link-out.py")
+            try:
+                if os.path.lexists(link):
+                    os.unlink(link)  # a stale link from a killed run
+                os.symlink(target, link)
+                self.assertTrue(os.path.isfile(link))
+                for bullet in ("- `%s`, `tests/test_hooks.py::ProdGuard.test_deny_mode`" % target,
+                               "- `%s`, `tests/test_hooks.py::ProdGuard.test_deny_mode`" % os.path.join(ROOT, "hooks/prod_guard.py"),
+                               "- `hooks/zz-link-out.py`, `tests/test_hooks.py::ProdGuard.test_deny_mode`"):
+                    f = check(NOTES + "## Built and tested\n\n%s\n" % bullet)
+                    self.assertTrue(any("cites no file" in x for x in f), (bullet, f))
+            finally:
+                if os.path.lexists(link):
+                    os.unlink(link)
+
+    def test_an_unreadable_test_file_has_no_tests(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=os.path.join(ROOT, "tests"), delete=False) as fh:
+            fh.write("class Fake:\n    def test_x(self):\n        pass\n    def (:\n")
         try:
-            for bullet in ("- `/etc/hostname.py`, `tests/test_hooks.py::ProdGuard.test_deny_mode`",
-                           "- `%s`, `tests/test_hooks.py::ProdGuard.test_deny_mode`" % os.path.join(ROOT, "hooks/prod_guard.py"),
-                           "- `hooks/zz-link-out.py`, `tests/test_hooks.py::ProdGuard.test_deny_mode`"):
-                f = check(NOTES + "## Built and tested\n\n%s\n" % bullet)
-                self.assertTrue(any("cites no file" in x for x in f), (bullet, f))
+            self.assertFalse(pc.has_test("tests/" + os.path.basename(fh.name), "Fake", "test_x"))
         finally:
-            os.unlink(link)
+            os.unlink(fh.name)
+
+    def test_nested_class_and_async_methods(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=os.path.join(ROOT, "tests"), delete=False) as fh:
+            fh.write("class Fake:\n    class Inner:\n        def test_inner(self):\n            pass\n"
+                     "    async def test_async(self):\n        pass\n")
+        try:
+            rel = "tests/" + os.path.basename(fh.name)
+            self.assertFalse(pc.has_test(rel, "Fake", "test_inner"))  # a method of a nested class is not Fake's
+            self.assertTrue(pc.has_test(rel, "Fake", "test_async"))
+        finally:
+            os.unlink(fh.name)
+
+    def test_a_closer_needs_nothing_after_it_and_at_most_3_spaces(self):
+        for closer in ("``` not a closer", "    ```", "```\u00a0"):
+            f = check(NOTES + "```\ncode\n%s\nIt cannot be set.\n" % closer)
+            self.assertTrue(any("never closed" in x for x in f), (closer, f))
+        for closer in ("   ```", "```  ", "```\t"):
+            self.assertEqual(check(NOTES + "```\ncode\n%s\n" % closer), [], closer)
 
     def test_a_fence_closes_only_with_its_own_kind(self):
         for opener, closer in (("```", "~~~"), ("````", "```"), ("~~~", "```")):

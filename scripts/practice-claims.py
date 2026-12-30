@@ -56,7 +56,8 @@ def blocks(text):
         if f and fence is None:
             fence = f.group(1)
             continue
-        if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) and not line.strip()[len(f.group(1)):].strip():
+        if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) \
+                and not line.lstrip(" ")[len(f.group(1)):].strip(" \t"):  # only spaces or tabs after a closer
             fence = None
             continue
         if fence:
@@ -110,7 +111,7 @@ def has_test(path, cls, name):
         return False
     try:
         tree = ast.parse(src)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):  # unreadable test file: no test (fail closed)
         return False
     # a real method of a top-level class: not a nested def, and not text inside a docstring or string
     return any(isinstance(c, ast.ClassDef) and c.name == cls and any(
