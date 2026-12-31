@@ -677,7 +677,6 @@ class ForkCheck(unittest.TestCase):
         self.assertIn("if: github.event_name == 'push'", main_job)
         self.assertIn("secrets.", main_job)
 
-
     def test_push_to_main_never_skips_a_required_input(self):
         """Retro #1 (31 Dec): a gate that skips a required input on main reads green and checked nothing. Every job
         that runs on a push to main must fail when its input is missing, so no --allow-missing* flag may reach it."""
@@ -685,13 +684,94 @@ class ForkCheck(unittest.TestCase):
         for name in sorted(os.listdir(wf)):
             with open(os.path.join(wf, name)) as f:
                 text = f.read()
-            if not re.search(r"^\s+push:", text.split("jobs:")[0], re.M):
-                continue
-            for job in re.split(r"\n(?=  [\w-]+:\n)", text.split("\njobs:\n", 1)[1]):
-                if "if: github.event_name == 'pull_request'" in job:
-                    continue  # never runs on a push
-                code = "\n".join(l for l in job.splitlines() if not l.strip().startswith("#"))
-                self.assertNotRegex(code, r"--allow-missing", "%s: %s" % (name, job.splitlines()[0].strip()))
+            self.assertEqual(allow_missing_violations(text), [], name)
+
+
+def allow_missing_violations(text):
+    """Names of the jobs that can run on a push and pass an --allow-missing* flag."""
+    out = []
+    if not re.search(r"^\s+push:", text.split("jobs:")[0], re.M):
+        return out
+    for job in re.split(r"\n(?=  [\w-]+:\n)", text.split("\njobs:\n", 1)[1]):
+        if "if: github.event_name == 'pull_request'" in job:
+            continue  # never runs on a push
+        code = "\n".join(l for l in job.splitlines() if not l.strip().startswith("#"))
+        if re.search(r"--allow-missing", code):
+            out.append(job.splitlines()[0].strip().rstrip(":"))
+    return out
+
+
+FLAG = "python3 -I scripts/privacy-gate.py --allow-missing-denylist"
+
+
+def workflow(on, job_if=None, steps=None, header="name: t\n", job="gate"):
+    """A sample workflow: `on` is the raw on: block, one job `job` whose steps pass FLAG unless steps is given."""
+    lines = [header + on.rstrip("\n"), "", "jobs:", "  %s:" % job]
+    if job_if is not None:
+        lines.append("    if: " + job_if)
+    lines.append("    runs-on: ubuntu-latest")
+    lines.append("    steps:")
+    lines.extend(steps or ["      - run: " + FLAG])
+    return "\n".join(lines) + "\n"
+
+
+class PushJobReader(unittest.TestCase):
+    """The workflow reader behind test_push_to_main_never_skips_a_required_input (review round 1 of #10): each
+    evasion form a reviewer named must still be seen as a push-capable job passing the flag."""
+
+    PUSH = "on:\n  push:\n    branches: [main]\n"
+
+    def flagged(self, text):
+        return allow_missing_violations(text)
+
+    # what a job-level pull_request-only `if:` may exempt, and nothing more
+    def test_compound_job_if_is_push_capable(self):
+        text = workflow(self.PUSH, job_if="github.event_name == 'pull_request' || github.ref == 'refs/heads/main'")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    def test_step_level_if_does_not_exempt_the_job(self):
+        steps = ["      - if: github.event_name == 'pull_request'", "        run: echo pr",
+                 "      - run: " + FLAG]
+        self.assertEqual(self.flagged(workflow(self.PUSH, steps=steps)), ["gate"])
+
+    def test_if_text_in_a_comment_does_not_exempt_the_job(self):
+        steps = ["      # if: github.event_name == 'pull_request'", "      - run: " + FLAG]
+        self.assertEqual(self.flagged(workflow(self.PUSH, steps=steps)), ["gate"])
+
+    def test_if_in_a_trailing_comment_does_not_exempt_the_job(self):
+        text = workflow(self.PUSH, job_if="always()  # if: github.event_name == 'pull_request'")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    # every form of on: that includes push
+    def test_on_push_scalar(self):
+        self.assertEqual(self.flagged(workflow("on: push\n")), ["gate"])
+
+    def test_on_push_flow_list(self):
+        self.assertEqual(self.flagged(workflow("on: [pull_request, push]\n")), ["gate"])
+
+    def test_on_push_flow_map(self):
+        self.assertEqual(self.flagged(workflow("on: {pull_request: {}, push: {branches: [main]}}\n")), ["gate"])
+
+    def test_on_push_block_list(self):
+        self.assertEqual(self.flagged(workflow("on:\n  - pull_request\n  - push\n")), ["gate"])
+
+    def test_jobs_word_in_a_comment_above_on(self):
+        text = workflow(self.PUSH, header="name: t\n# the jobs: below run on pushes too\n")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    def test_crlf_line_endings(self):
+        self.assertEqual(self.flagged(workflow(self.PUSH).replace("\n", "\r\n")), ["gate"])
+
+    def test_job_key_with_a_trailing_comment_is_its_own_job(self):
+        steps = ["      - run: echo pr", "", "  main-gate:  # runs on push", "    runs-on: ubuntu-latest",
+                 "    steps:", "      - run: " + FLAG]
+        text = workflow(self.PUSH, job_if="github.event_name == 'pull_request'", steps=steps)
+        self.assertEqual(self.flagged(text), ["main-gate"])
+
+    def test_unreadable_on_counts_as_push_capable(self):
+        # a YAML alias (or any form the reader does not know) fails closed: the workflow is scanned
+        self.assertEqual(self.flagged(workflow("on: *events\n")), ["gate"])
+
 
 class CleanSeed(unittest.TestCase):
     def test_repo_passes(self):
