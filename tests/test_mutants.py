@@ -406,6 +406,7 @@ class Mutate(unittest.TestCase):
         r = Repo("")
         try:
             bad = self._survivors(r, self.UNITTEST)
+            self.assertTrue(bad)
             key = sorted(bad)[0]
             at, kind = key.split(" ")
             path, line, col = at.rsplit(":", 2)
@@ -420,7 +421,9 @@ class Mutate(unittest.TestCase):
         r = Repo("")
         try:
             bad = self._survivors(r, self.UNITTEST)
-            key = next(k for k in sorted(bad) if k.endswith(" boolop"))
+            boolops = [k for k in sorted(bad) if k.endswith(" boolop")]
+            self.assertTrue(boolops, bad)
+            key = boolops[0]
             r.write("triage.txt", entry(key, bad[key], "equivalent: a fixture with no test yet"))
             r.write("hooks/push_guard.py", GUARD_HEAD.replace('"main"', '"mast"'))  # same length, same line:col
             r.git("commit", "-qam", "edit the condition")
