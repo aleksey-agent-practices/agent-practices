@@ -14,8 +14,11 @@ GATE = os.path.join(ROOT, "scripts", "privacy-gate.py")
 WORD = "zq" + "plantedword"  # the test deny-list entry
 
 
-def gate(*args, denylist_value=WORD, cwd=None):
-    env = {k: v for k, v in os.environ.items() if k != "PRIVACY_DENYLIST"}
+def gate(*args, denylist_value=WORD, cwd=None, ci=None):
+    # Hermetic: the gate reads GITHUB_* to refuse an optional deny list outside pull requests, so the suite
+    # must not inherit the runner's own event (it runs on pushes to main too). `ci` sets them explicitly.
+    env = {k: v for k, v in os.environ.items() if k != "PRIVACY_DENYLIST" and not k.startswith("GITHUB_")}
+    env.update(ci or {})
     if denylist_value is not None:
         env["PRIVACY_DENYLIST"] = denylist_value
     return subprocess.run([sys.executable, "-I", GATE, *args], capture_output=True, text=True, env=env,
@@ -676,6 +679,67 @@ class ForkCheck(unittest.TestCase):
         main_job = ci[ci.index("  privacy-gate-main:"):ci.index("  tests:")]
         self.assertIn("if: github.event_name == 'push'", main_job)
         self.assertIn("secrets.", main_job)
+
+
+class OptionalDenylistOnlyOnPullRequests(unittest.TestCase):
+    """The gate itself refuses to make the deny list optional on GitHub Actions unless the event is a pull
+    request (review of #10, round 3: abbreviations and --no-denylist skipped the list on a push to main)."""
+
+    SPELLINGS = ["--allow-missing-denylist", "--allow", "--allow-miss", "--no-denylist", "--no-d"]
+
+    def clean_file(self, d):
+        path = os.path.join(d, "a.md")
+        with open(path, "w") as f:
+            f.write("clean\n")
+        return path
+
+    def test_every_spelling_is_refused_on_a_push(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.clean_file(d)
+            for flag in self.SPELLINGS:
+                with self.subTest(flag=flag):
+                    r = gate(flag, path, denylist_value=None, cwd=d,
+                             ci={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"})
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_other_events_and_a_missing_event_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.clean_file(d)
+            for event in ["schedule", "workflow_dispatch", "merge_group", ""]:
+                for flag in ["--allow-missing-denylist", "--no-denylist"]:
+                    with self.subTest(event=event, flag=flag):
+                        ci = {"GITHUB_ACTIONS": "true"}
+                        if event:
+                            ci["GITHUB_EVENT_NAME"] = event
+                        r = gate(flag, path, denylist_value=None, cwd=d, ci=ci)
+                        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                        self.assertIn("only on pull requests", r.stderr)
+
+    def test_abbreviations_are_refused_everywhere(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.clean_file(d)
+            for flag in ["--allow", "--allow-miss", "--no-d", "--hide"]:
+                with self.subTest(flag=flag):
+                    r = gate(flag, path, denylist_value=None, cwd=d)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("unrecognized arguments", r.stderr)
+
+    def test_pull_request_events_keep_both_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.clean_file(d)
+            for event in ["pull_request", "pull_request_target"]:
+                ci = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": event}
+                r = gate("--allow-missing-denylist", path, denylist_value=None, cwd=d, ci=ci)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("deny list SKIPPED", r.stderr)
+                r = gate("--no-denylist", path, denylist_value=None, cwd=d, ci=ci)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_deny_list_present_on_a_push_is_unaffected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.clean_file(d)
+            r = gate(path, cwd=d, ci={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class CleanSeed(unittest.TestCase):
