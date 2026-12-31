@@ -62,7 +62,9 @@ jobs:
           # Exempt the author email of github.sha only if GitHub's API shows a verified GitHub web merge
           # (scripts/web-merge-head.sh prints nothing on any doubt or error, and then the gate scans it all).
           head=$(scripts/web-merge-head.sh "$GITHUB_SHA")
-          python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range" ${head:+--web-merge-head "$head"}
+          # No --allow-missing-denylist: on main a missing deny list fails the job (retro #1, 31 Dec). A skipped
+          # check read green here before, while private words were never checked.
+          python3 -I scripts/privacy-gate.py --commits "$range" ${head:+--web-merge-head "$head"}
 
   tests:
     runs-on: ubuntu-latest

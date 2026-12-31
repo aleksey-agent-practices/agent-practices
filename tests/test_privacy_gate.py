@@ -678,6 +678,21 @@ class ForkCheck(unittest.TestCase):
         self.assertIn("secrets.", main_job)
 
 
+    def test_push_to_main_never_skips_a_required_input(self):
+        """Retro #1 (31 Dec): a gate that skips a required input on main reads green and checked nothing. Every job
+        that runs on a push to main must fail when its input is missing, so no --allow-missing* flag may reach it."""
+        wf = os.path.join(ROOT, ".github", "workflows")
+        for name in sorted(os.listdir(wf)):
+            with open(os.path.join(wf, name)) as f:
+                text = f.read()
+            if not re.search(r"^\s+push:", text.split("jobs:")[0], re.M):
+                continue
+            for job in re.split(r"\n(?=  [\w-]+:\n)", text.split("\njobs:\n", 1)[1]):
+                if "if: github.event_name == 'pull_request'" in job:
+                    continue  # never runs on a push
+                code = "\n".join(l for l in job.splitlines() if not l.strip().startswith("#"))
+                self.assertNotRegex(code, r"--allow-missing", "%s: %s" % (name, job.splitlines()[0].strip()))
+
 class CleanSeed(unittest.TestCase):
     def test_repo_passes(self):
         r = gate()
