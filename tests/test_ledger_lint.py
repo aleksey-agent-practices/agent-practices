@@ -89,7 +89,7 @@ class LedgerRows(unittest.TestCase):
 
     def test_a_repeated_finding_fails(self):
         found = ll.check_rows(HEAD + ROW1 + ROW1)
-        self.assertEqual(found, ["docs/corrections.md:4: the same finding is already in row 3"])
+        self.assertEqual(found, ["docs/corrections.md:4: the same finding is already on line 3"])
 
 
 class Repo:
@@ -196,12 +196,12 @@ class PullRequestMode(unittest.TestCase):
     def test_a_rename_out_of_a_guarded_path_needs_a_row(self):
         self.repo.git("mv", "hooks/x_guard.py", "lib/helper.py")
         self.repo.commit("move the guard out")
-        self.assertNeedsRow("hooks/x_guard.py")
+        self.assertNeedsRow("hooks/x_guard.py -> lib/helper.py")
 
     def test_a_rename_into_a_guarded_path_needs_a_row(self):
         self.repo.git("mv", "lib/plain.py", "hooks/plain.py")
         self.repo.commit("move into hooks")
-        self.assertNeedsRow("lib/plain.py, hooks/plain.py")
+        self.assertNeedsRow("lib/plain.py -> hooks/plain.py")
 
     def test_a_deleted_guard_needs_a_row(self):
         self.repo.git("rm", "-q", "hooks/x_guard.py")

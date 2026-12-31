@@ -1,0 +1,35 @@
+name: ledger
+
+# Retro #5 (31 Dec): a pull request labelled correction, or one that changes a guard or a test standard, adds a
+# row to docs/corrections.md in the same pull request (scripts/ledger-lint.py). Its own workflow, so that adding
+# or removing a label re-runs this check alone and never leaves a stale pass, without re-running all of ci.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ledger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # No secrets and no target-branch trigger: this runs the pull request's own code with a read-only token.
+  ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: A guard or correction change adds a ledger row
+        env:
+          # The base branch as it is now (fetch-depth 0 fetches every branch), not the base commit in the event, which
+          # can be older; the script diffs from the merge base of the pull request's head and that branch.
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The label names as a JSON list, so a comma inside a name cannot forge another label.
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: python3 -I scripts/ledger-lint.py --base "origin/$BASE_REF" --head "$HEAD_SHA" --labels-json "$LABELS_JSON"
