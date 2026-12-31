@@ -4,8 +4,9 @@
     python3 -I skills/verify/mutate.py --base <sha> [--seed <pr>] [--per-file 10] [--triage FILE] [--summary FILE] -- <test command>
     python3 -I skills/verify/mutate.py --base <sha> -- auto    # the test modules that name the file, else all
 
-For every changed .py file that is not a test, it picks up to --per-file one-site mutants on the changed lines
-(seeded, so a rerun picks the same ones). It writes each mutant into the file, runs the test command, and
+For every changed .py file that is not a test (paths from `git diff --name-only -z`, lines from each file's own
+hunk headers), it picks up to --per-file one-site mutants on the changed lines
+(seeded, so a rerun picks the same ones); a site counts when any line it spans changed. It writes each mutant into the file, runs the test command, and
 restores the file byte for byte. A mutant is killed when the command exits non-zero (a timeout counts as killed)
 and survives when it exits 0. Operators (the kind printed per mutant): cmp (comparison swap), boolop (and <->
 or), not (`not x` -> `x`), bool (True <-> False), int (int + 1), ret (`return X` -> `return None`), if (the
@@ -15,12 +16,13 @@ tree, or it is skipped and listed. The tests run with no bytecode cache for the 
 before every run, and PYTHONDONTWRITEBYTECODE=1 is set), so a run never imports an earlier mutant's .pyc.
 
 Gate: a survivor in a guard file (under the top-level hooks/, or a file name containing "guard") fails the run
-unless the triage file lists it, one line per survivor, keyed by path, line, column and operator exactly as the
-output prints them (the column tells two sites on one line apart):
-    <path>:<line>:<col>: <kind>: equivalent: <why, in at least three words>
-    <path>:<line>:<col>: <kind>: test: tests/<x>.py::<Class>.<test_method>
-A `test:` entry must name an existing test method, and that test is run against the mutant: it clears the
-survivor only when it kills it. A malformed or unknown triage line stops the run (exit 2); blank lines and
+unless the triage file lists it, one line per survivor, copied from the output line:
+    <path>:<line>:<col>: <kind>: <hash>: equivalent: <why, in at least three words>
+    <path>:<line>:<col>: <kind>: <hash>: test: tests/<x>.py::<Class>.<test_method>
+An entry is keyed by path, kind and hash; the hash is of the mutated expression's own source text, so any edit
+to that expression voids the entry. line:col is only a hint for the reader. A `test:` entry must name an
+existing test method, which is run twice: it must pass on the pristine code and fail on the mutant, or it clears
+nothing. A malformed or unknown triage line stops the run (exit 2); blank lines and
 lines starting with # are ignored. The triage file comes from the pull request, so its lines are part of the
 reviewed diff. A guard file that cannot be parsed fails closed. A survivor anywhere else is reported only.
 --guard-only mutates guard files only (the CI gate; the full sample is for the Evidence block). --budget SECONDS
@@ -37,6 +39,7 @@ import argparse
 import ast
 import copy
 import glob
+import hashlib
 import os
 import random
 import re
@@ -44,6 +47,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 CMP_SWAP = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.Lt: ast.GtE, ast.GtE: ast.Lt, ast.Gt: ast.LtE,
@@ -52,7 +56,7 @@ CMP_TEXT = {ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.GtE: ">=", ast.Gt: "
             ast.NotIn: "not in", ast.Is: "is", ast.IsNot: "is not"}
 KINDS = ("cmp", "boolop", "not", "bool", "int", "ret", "if")
 TRIAGE = re.compile(r"^(?:-\s+)?(?P<path>[^\s:][^:]*\.py):(?P<line>[1-9]\d*):(?P<col>[1-9]\d*):\s*(?P<kind>%s):\s*"
-                    r"(?P<how>equivalent|test):\s*(?P<what>.*?)\s*$" % "|".join(KINDS))
+                    r"(?P<hash>[0-9a-f]{12}):\s*(?P<how>equivalent|test):\s*(?P<what>.*?)\s*$" % "|".join(KINDS))
 TEST_REF = re.compile(r"^(?P<file>tests/(?:[A-Za-z_]\w*/)*test_\w+\.py)::(?P<cls>[A-Za-z_]\w*)\.(?P<meth>test\w*)$")
 
 
@@ -60,20 +64,35 @@ def git(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
 
 
+HUNK = re.compile(r"^@@+ (?:-\d+(?:,\d+)? )+\+(\d+)(?:,(\d+))? @@")
+
+
 def changed_lines(base):
-    """{path: set(line numbers)} for added or changed lines of non-test .py files, base..HEAD."""
-    out, path = {}, None
-    for line in git("diff", "-U0", "--no-color", "--no-ext-diff", base + "...HEAD", "--", "*.py").splitlines():
-        if line.startswith("+++ "):
-            p = line[4:]
-            path = p[2:] if p.startswith("b/") else None
-            if path and (path.startswith("tests/") or os.path.basename(path).startswith("test_")):
-                path = None
-        elif path and line.startswith("@@"):
-            m = re.search(r"\+(\d+)(?:,(\d+))?", line)
-            start, n = int(m.group(1)), int(m.group(2) or 1)
-            out.setdefault(path, set()).update(range(start, start + n))
-    return {p: ls for p, ls in out.items() if ls and os.path.isfile(p)}
+    """{path: set(line numbers)} for added or changed lines of non-test .py files, base...HEAD. The paths come
+    from git's -z name list (exact bytes, no quoting), the lines from each file's own diff hunk headers, never
+    from the display paths of a combined diff."""
+    out = {}
+    names = git("diff", "--name-only", "-z", "--no-color", base + "...HEAD").split("\0")
+    for path in sorted(n for n in names if n.endswith(".py")):
+        if path.startswith("tests/") or os.path.basename(path).startswith("test_") or not os.path.isfile(path):
+            continue
+        lines = set()
+        diff = git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", base + "...HEAD", "--",
+                   ":(literal)" + path)
+        for line in diff.splitlines():
+            m = HUNK.match(line)
+            if m:
+                start, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+                lines.update(range(start, start + n))
+        if lines:
+            out[path] = lines
+    return out
+
+
+def span_lines(kind, node):
+    """The lines a site spans: the condition for an if, the node itself otherwise."""
+    n = node.test if kind == "if" else node
+    return set(range(n.lineno, (n.end_lineno or n.lineno) + 1))
 
 
 def sites(tree):
@@ -152,6 +171,18 @@ def expected_tree(tree, idx):
     return tree
 
 
+def target(kind, node):
+    """The node whose text a mutant replaces."""
+    return node.value if kind == "ret" else node.test if kind == "if" else node
+
+
+def digest(src, tree, idx):
+    """12 hex digits of sha256 over the kind, the operator index and the mutated expression's source text."""
+    kind, node, i = sites(tree)[idx]
+    text = Source(src).seg(target(kind, node))
+    return hashlib.sha256(("%s\0%s\0%s" % (kind, i or 0, text)).encode("utf-8")).hexdigest()[:12]
+
+
 def mutant(src, tree, idx):
     """The source with site idx mutated, splicing only that node's text, or None when it does not give the mutated
     tree or does not compile."""
@@ -202,8 +233,9 @@ def clear_bytecode(path):
 
 def write_file(path, data):
     """Replace the file's bytes in one step (a reader never sees half a file), keeping its mode."""
-    tmp = path + ".mutate-tmp"
-    with open(tmp, "wb") as fh:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix="." + os.path.basename(path) + ".",
+                               suffix=".mutate-tmp")
+    with os.fdopen(fd, "wb") as fh:
         fh.write(data)
     shutil.copymode(path, tmp)
     os.replace(tmp, path)
@@ -222,7 +254,7 @@ def run_tests(cmd, timeout, files):
 
 
 def read_triage(path):
-    """({(path, line, kind): (how, what)}, [errors])."""
+    """({(path, kind, hash): (how, what)}, [errors])."""
     out, errors = {}, []
     with open(path, encoding="utf-8") as fh:
         for n, raw in enumerate(fh, 1):
@@ -231,11 +263,11 @@ def read_triage(path):
                 continue
             m = TRIAGE.match(line)
             if not m:
-                errors.append("triage line %d: not `<path>:<line>:<col>: <kind>: equivalent: <why>` or "
-                              "`<path>:<line>:<col>: <kind>: test: tests/<x>.py::<Class>.<test>` (kinds: %s)"
+                errors.append("triage line %d: not `<path>:<line>:<col>: <kind>: <hash>: equivalent: <why>` or "
+                              "`<path>:<line>:<col>: <kind>: <hash>: test: tests/<x>.py::<Class>.<test>` (kinds: %s)"
                               % (n, ", ".join(KINDS)))
                 continue
-            key = (m["path"], int(m["line"]), int(m["col"]), m["kind"])
+            key = (m["path"], m["kind"], m["hash"])
             if m["how"] == "equivalent":
                 if len(m["what"].split()) < 3:
                     errors.append("triage line %d: equivalent: needs a reason of at least three words" % n)
@@ -249,7 +281,7 @@ def read_triage(path):
                     errors.append("triage line %d: test: %s does not exist" % (n, m["what"]))
                     continue
             if key in out:
-                errors.append("triage line %d: a second entry for %s:%d:%d %s" % ((n,) + key))
+                errors.append("triage line %d: a second entry for %s %s %s" % ((n,) + key))
                 continue
             out[key] = (m["how"], m["what"])
     return out, errors
@@ -335,6 +367,12 @@ def main(argv):
             print("mutate: the tests for %s fail without any mutant, so no mutant can be judged" % path,
                   file=sys.stderr)
             return 2
+    pristine_ok = {}  # each test: triage entry must pass on the pristine code, or it proves nothing
+    for how, what in sorted(set(triaged.values())):
+        if how == "test":
+            t = TEST_REF.match(what)
+            pristine_ok[what] = run_tests([sys.executable, "-B", "-m", "unittest", "%s.%s.%s" % (
+                t["file"][:-3].replace("/", "."), t["cls"], t["meth"])], a.timeout, files) == 0
     bad, used = [], set()
     killed = survived = not_judged = not_sampled = 0
 
@@ -355,28 +393,29 @@ def main(argv):
                 rows.append("- %s: not parsable, skipped" % path)
             continue
         all_sites, where = sites(tree), Source(src)
-        cands = [i for i, (_, node, _) in enumerate(all_sites) if getattr(node, "lineno", None) in files[path]]
+        cands = [i for i, (kind, node, _) in enumerate(all_sites) if span_lines(kind, node) & files[path]]
         picks = sorted(random.Random("%s:%s" % (a.seed, path)).sample(cands, min(a.per_file, len(cands))))
         try:
             for idx in picks:
                 kind, node, i = all_sites[idx]
                 line = node.lineno
                 col = where.column(node.comparators[i] if kind == "cmp" else node)
-                at = "%s:%d:%d" % (path, line, col)
+                h = digest(src, tree, idx)
+                at = "`%s:%d:%d` %s (%s)" % (path, line, col, kind, h)  # what a triage line copies
                 remaining = left()
                 if remaining is not None and remaining <= 0:
                     if is_guard(path):
                         not_judged += 1
                         bad.append((path, line))
-                        rows.append("- `%s` %s: not judged (the budget of %ds is used up; guard file: fails closed)"
-                                    % (at, kind, a.budget))
+                        rows.append("- %s: not judged (the budget of %ds is used up; guard file: fails closed)"
+                                    % (at, a.budget))
                     else:
                         not_sampled += 1
-                        rows.append("- `%s` %s: not sampled (the budget of %ds is used up)" % (at, kind, a.budget))
+                        rows.append("- %s: not sampled (the budget of %ds is used up)" % (at, a.budget))
                     continue
                 text = mutant(src, tree, idx)
                 if text is None:
-                    rows.append("- `%s` %s: skipped (the mutant does not parse back or compile)" % (at, kind))
+                    rows.append("- %s: skipped (the mutant does not parse back or compile)" % at)
                     continue
                 write_file(path, text.encode("utf-8"))
                 capped = remaining is not None and remaining < a.timeout
@@ -385,18 +424,18 @@ def main(argv):
                     if is_guard(path):
                         not_judged += 1
                         bad.append((path, line))
-                        rows.append("- `%s` %s: not judged (the budget of %ds is used up; guard file: fails closed)"
-                                    % (at, kind, a.budget))
+                        rows.append("- %s: not judged (the budget of %ds is used up; guard file: fails closed)"
+                                    % (at, a.budget))
                     else:
                         not_sampled += 1
-                        rows.append("- `%s` %s: not sampled (the budget of %ds is used up)" % (at, kind, a.budget))
+                        rows.append("- %s: not sampled (the budget of %ds is used up)" % (at, a.budget))
                     continue
                 if rc != 0:
                     killed += 1
-                    rows.append("- `%s` %s: killed%s" % (at, kind, " (timeout)" if rc == "timeout" else ""))
+                    rows.append("- %s: killed%s" % (at, " (timeout)" if rc == "timeout" else ""))
                     continue
                 survived += 1
-                key = (path, line, col, kind)
+                key = (path, kind, h)
                 how, what = triaged.get(key, (None, None))
                 guard = is_guard(path)
                 if how:
@@ -407,7 +446,12 @@ def main(argv):
                     t = TEST_REF.match(what)
                     ref = [sys.executable, "-B", "-m", "unittest",
                            "%s.%s.%s" % (t["file"][:-3].replace("/", "."), t["cls"], t["meth"])]
-                    if run_tests(ref, a.timeout, files) != 0:
+                    if not pristine_ok[what]:
+                        note = " (%s%s fails on the pristine code, so it proves nothing)" % (
+                            "guard file: " if guard else "", what)
+                        if guard:
+                            bad.append((path, line))
+                    elif run_tests(ref, a.timeout, files) != 0:
                         note = " (triaged: killed by %s)" % what
                     else:
                         note = " (%s%s does not kill it)" % ("guard file: " if guard else "", what)
@@ -418,11 +462,11 @@ def main(argv):
                     bad.append((path, line))
                 else:
                     note = ""
-                rows.append("- `%s` %s: survived%s" % (at, kind, note))
+                rows.append("- %s: survived%s" % (at, note))
         finally:
             write_file(path, pristine)
     for key in sorted(set(triaged) - used):
-        rows.append("- triage entry %s:%d:%d %s matched no survivor" % key)
+        rows.append("- triage entry %s %s %s matched no survivor" % key)
     out = ["**Mutants** (seed %d, up to %d per changed file, base %s)" % (a.seed, a.per_file, a.base[:12]),
            "\n".join(rows) if rows else "- no mutation site on the changed lines",
            "- %d killed, %d survived, %d untriaged in guard files" % (killed, survived, len(bad) - not_judged)]

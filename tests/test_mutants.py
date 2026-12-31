@@ -727,12 +727,12 @@ class Mutate(unittest.TestCase):
         try:
             r.write("slow.py", "import sys, time\nif open('z_guard.py').read() != %r or open('a/util.py').read() != %r:\n"
                     "    time.sleep(3)\n    sys.exit(1)\n" % (GUARD_HEAD, util))
-            p = r.run("mutate.py", "--base", r.base, "--per-file", "1", "--budget", "4", "--", sys.executable, "slow.py")
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "1", "--budget", "6", "--", sys.executable, "slow.py")
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             got = rows(p.stdout)
             self.assertEqual([v for k, v in got.items() if k.startswith("z_guard.py")], ["killed"], p.stdout)
             self.assertEqual([v for k, v in got.items() if k.startswith("a/util.py")],
-                             ["not sampled (the budget of 4s is used up)"], p.stdout)
+                             ["not sampled (the budget of 6s is used up)"], p.stdout)
         finally:
             r.close()
 

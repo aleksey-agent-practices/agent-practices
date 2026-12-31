@@ -10,9 +10,12 @@ the scratch root, the way `python3 -m unittest discover -s tests` does (the root
 sys.path). A small runner records each test's own unittest outcome, so no exit code is guessed at.
 
 Outcome on base, per test:
-- an assertion failure of that test: red (good);
-- an ImportError of code that is new in the pull request: red (good). New means a module that is missing on
-  base but has a .py file in HEAD's tree, or a name that is missing from a module of this repo;
+- an assertion failure raised in that test's own body (or one of its subtests): red (good). An assertion in
+  setUp, tearDown or a cleanup cannot be judged: the body may never have run;
+- an ImportError of code that is new in the pull request: red (good). New means a module that has a .py file in
+  HEAD's tree and none in base's, or a name that HEAD's version of the repo module defines at the top level and
+  base's version does not. Any other ImportError (a circular import, a name missing in HEAD too) cannot be
+  judged;
 - a pass: GREEN, which fails the check, unless the test's docstring starts with "pin:" (a refactor,
   characterisation or pin test; say why, and plant a mutant for it under Evidence instead);
 - anything else (another error, an error in setUp or setUpClass, a skip, an expected failure, a timeout, a test
@@ -48,8 +51,11 @@ def exc(err):
     d = {"type": type(e).__name__, "msg": str(e)[:200]}
     if isinstance(e, ImportError):
         d.update(import_error=True, missing=isinstance(e, ModuleNotFoundError), name=e.name,
-                 path=os.path.realpath(e.path) if e.path else None)
+                 name_from=getattr(e, "name_from", None), path=os.path.realpath(e.path) if e.path else None)
     return d
+
+
+state = {"in_body": False, "body_failed": False}
 
 
 class Result(unittest.TestResult):
@@ -65,7 +71,10 @@ class Result(unittest.TestResult):
 
     def addSubTest(self, test, sub, err):
         if err is not None:
-            self.outcomes.append(("fail" if issubclass(err[0], test.failureException) else "error", exc(err)))
+            failed = issubclass(err[0], test.failureException)
+            if failed and state["in_body"]:
+                state["body_failed"] = True
+            self.outcomes.append(("fail" if failed else "error", exc(err)))
 
     def addSkip(self, test, reason):
         self.outcomes.append(("skip", {"msg": str(reason)[:200]}))
@@ -92,8 +101,22 @@ else:
         res = {"outcomes": [["notfound", {}]]}
     else:
         r = Result()
-        unittest.TestSuite([cls(meth)]).run(r)
-        res = {"outcomes": r.outcomes}
+        case = cls(meth)
+        body = getattr(case, meth)
+
+        def wrapped(*args, **kwargs):  # marks an assertion raised by the test body itself
+            state["in_body"] = True
+            try:
+                return body(*args, **kwargs)
+            except case.failureException:
+                state["body_failed"] = True
+                raise
+            finally:
+                state["in_body"] = False
+
+        setattr(case, meth, wrapped)
+        unittest.TestSuite([case]).run(r)
+        res = {"outcomes": r.outcomes, "body_failed": state["body_failed"]}
 with open(out, "w", encoding="utf-8") as fh:
     json.dump(res, fh)
 '''
@@ -169,7 +192,40 @@ def py_files(rev):
     return [p for p in git("ls-tree", "-r", "-z", "--name-only", rev).split("\0") if p.endswith(".py")]
 
 
-def is_new_code(e, scratch, head_files, base_files):
+def top_names(src):
+    """Names a module defines at its top level, or None when it does not parse."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    out = set()
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(n.name)
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                out.update(x.id for x in ast.walk(t) if isinstance(x, ast.Name))
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            out.update((a.asname or a.name).split(".")[0] for a in n.names)
+    return out
+
+
+def defines(rev, rel, name, files):
+    """True when the module at rel, as of rev, defines name (or, for a package, has a submodule of that name)."""
+    try:
+        names = top_names(git("show", "%s:%s" % (rev, rel)))
+    except subprocess.CalledProcessError:
+        return False
+    if names and name in names:
+        return True
+    if rel == "__init__.py" or rel.endswith("/__init__.py"):
+        d = os.path.dirname(rel)
+        subs = (os.path.join(d, name + ".py"), os.path.join(d, name, "__init__.py"))
+        return any(x in files for x in subs)
+    return False
+
+
+def is_new_code(e, scratch, base, head_files, base_files):
     """True when an ImportError on base is about code the pull request adds (see the module docstring)."""
     if not e.get("import_error"):
         return False
@@ -181,18 +237,23 @@ def is_new_code(e, scratch, head_files, base_files):
         def has(files):
             return any(p == t or p.endswith("/" + t) for p in files for t in tails)
         return has(head_files) and not has(base_files)
-    path = e.get("path") or ""
+    # "cannot import name X from Y": Y must be a file of this repo, and X new in HEAD's version of it.
+    path, wanted = e.get("path") or "", e.get("name_from")
     real = os.path.realpath(scratch) + os.sep
-    return bool(name) and path.startswith(real)  # "cannot import name X from <a module of this repo>"
+    if not (wanted and path.startswith(real)):
+        return False
+    rel = path[len(real):].replace(os.sep, "/")
+    return defines("HEAD", rel, wanted, set(head_files)) and not defines(base, rel, wanted, set(base_files))
 
 
-def judge(outcomes, scratch, head_files, base_files):
+def judge(res, scratch, base, head_files, base_files):
     """(red, green, reason) from one test's recorded outcomes."""
+    outcomes = res["outcomes"]
     kinds = [k for k, _ in outcomes]
     if not outcomes:
         return "cannot", "the test did not run"
     errors = [e for k, e in outcomes if k == "error"]
-    if errors and all(is_new_code(e, scratch, head_files, base_files) for e in errors) and len(errors) == len(kinds):
+    if errors and all(is_new_code(e, scratch, base, head_files, base_files) for e in errors) and len(errors) == len(kinds):
         return "red", "red on base (the code it imports is new: %s)" % errors[0].get("name")
     if errors:
         return "cannot", "CANNOT JUDGE: %s on base (%s)" % (errors[0]["type"], errors[0]["msg"][:80].replace("|", "/"))
@@ -202,8 +263,10 @@ def judge(outcomes, scratch, head_files, base_files):
         return "cannot", "CANNOT JUDGE: the test is not found on base"
     if "xfail" in kinds or "xpass" in kinds:
         return "cannot", "CANNOT JUDGE: an expected-failure test"
-    if "fail" in kinds:
+    if "fail" in kinds and res.get("body_failed"):
         return "red", "red on base"
+    if "fail" in kinds:
+        return "cannot", "CANNOT JUDGE: an assertion outside the test body (setUp, tearDown or a cleanup)"
     if set(kinds) == {"pass"}:
         return "green", ""
     return "cannot", "CANNOT JUDGE: %s" % ",".join(kinds)
@@ -244,7 +307,7 @@ def main(argv):
                                     module, name, out], cwd=scratch, env=env, capture_output=True, timeout=a.timeout)
                 try:
                     with open(out, encoding="utf-8") as fh:
-                        verdict, text = judge(json.load(fh)["outcomes"], scratch, head_files, base_files)
+                        verdict, text = judge(json.load(fh), scratch, a.base, head_files, base_files)
                 except (OSError, ValueError, KeyError):
                     verdict, text = "cannot", "CANNOT JUDGE: the runner died (exit %d)" % p.returncode
             except subprocess.TimeoutExpired:
