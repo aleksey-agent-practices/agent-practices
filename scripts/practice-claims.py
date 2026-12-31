@@ -5,6 +5,8 @@ It catches the listed shapes below, and it is not complete: a page can claim "bu
 shapes the list does not have. It is a wording check, not a security control, and a reviewer still reads every page.
 
     python3 -I scripts/practice-claims.py            # checks practices/*.md, exit 1 on any finding
+    python3 -I scripts/practice-claims.py --docs     # also checks docs/*.md for unanchored claims
+    python3 -I scripts/practice-claims.py --body F   # checks a pull request body's Evidence for unanchored claims
 
 Tripwires, for every page in practices/ except README.md:
 - Its Status line is "in use" only if the page is on IN_USE below (pages whose code ships in this repo).
@@ -15,6 +17,11 @@ Tripwires, for every page in practices/ except README.md:
 - Outside such a section, a "practice notes" page may not use guarantee words (cannot, controls what,
   no ... can, guarantee, enforce, covers, ensures, prevents, blocks, impossible). Only "not enforced"
   and "not a security control" are allowed, so the page can say what it is not.
+Claims carry anchors (retro #4, 31 Dec), for a pull request body (--body FILE, its Evidence sections) and for
+docs/*.md (--docs, every section): a bullet or line that says built, tested, enforced or covers must hold an anchor
+in the same item: a cited file in this repo in backticks, a test as `tests/test_x.py::Class.test_name`, a GitHub
+run, pull request or commit link, or a fenced output block right after it. "not tested", "untested" and the like
+are allowed. Tables and fenced code are not read.
 It checks the wording and that cited paths exist, not whether the cited code does what the page says.
 It fails closed: no pages to check, a code fence left open, or a cited path outside the repository is a finding.
 """
@@ -153,17 +160,122 @@ def check_page(name, text):
     return found
 
 
+CLAIM = re.compile(r"\b(built|tested|enforc(?:e|es|ed|ing)|covers?|covered)\b", re.I)
+NEGATED = re.compile(r"\b(?:not|never|no|isn't|wasn't|aren't|weren't)\s+(?:yet\s+|been\s+|be\s+){0,2}"
+                     r"(?:built|tested|enforc\w*|cover\w*)\b|\buntested\b|\bunenforced\b", re.I)
+ANCHOR_PATH = re.compile(r"`([\w./-]+\.(?:py|sh|js|mjs|json|ya?ml|md|toml|txt))`")
+ANCHOR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:actions/runs/\d+|pull/\d+|commit/[0-9a-f]{7,40})\b")
+QUOTED_SPAN = re.compile(r'"[^"\n]*"|“[^”\n]*”|`[^`\n]*`')
+NOT_VERIFIED = re.compile(r"\bnot verified\b|\bunverified\b", re.I)
+SECTION = re.compile(r"^(#{1,6})\s+(.*?)\s*$|^\*\*([^*]+?)\*\*:?\s*$")
+
+
+def claim_items(text):
+    """(section, item text, followed by a fenced block) for each bullet or prose line outside fences and tables.
+    Raises OpenFence when a fence is never closed."""
+    items, section, fence, cur = [], None, None, None
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        f = FENCE.match(line)
+        if fence is None and f:
+            if cur is not None:
+                cur[2] = True  # a fenced block right after the item is its output
+                items.append(tuple(cur))
+                cur = None
+            fence = f.group(1)
+            continue
+        if fence is not None:
+            if f and f.group(1) == fence and not line.lstrip(" ")[len(fence):].strip(" \t"):
+                fence = None
+            continue
+        m = SECTION.match(line)
+        if m:
+            if cur is not None:
+                items.append(tuple(cur)); cur = None
+            section = m.group(2) or m.group(3)
+            continue
+        if not line.strip() or line.lstrip().startswith("|"):
+            if cur is not None and line.lstrip().startswith("|"):
+                items.append(tuple(cur)); cur = None
+            continue  # a blank line keeps the item open, so "claim:\n\n```output```" counts as anchored
+        if BULLET.match(line) or cur is None or not line.startswith("  "):
+            if cur is not None:
+                items.append(tuple(cur))
+            cur = [section, line.strip(), False]
+        else:
+            cur[1] += " " + line.strip()
+    if cur is not None:
+        items.append(tuple(cur))
+    if fence is not None:
+        raise OpenFence()
+    return items
+
+
+def anchored(item):
+    return (any(in_repo(p) for p in ANCHOR_PATH.findall(item)) or any(has_test(*t) for t in TEST_REF.findall(item))
+            or bool(ANCHOR_URL.search(item)))
+
+
+def check_anchors(name, text, evidence_only):
+    try:
+        items = claim_items(text)
+    except OpenFence:
+        return ["%s: a code fence is never closed" % name]
+    found = []
+    for section, item, has_output in items:
+        if evidence_only and not (section and re.search(r"\bevidence\b", section, re.I)):
+            continue
+        words = QUOTED_SPAN.sub(" ", NEGATED.sub(" ", item))  # a quoted word is named, not claimed
+        if not CLAIM.search(words) or NOT_VERIFIED.search(item) or has_output or anchored(item):
+            continue
+        found.append("%s: claim with no anchor (a file, a test, a run link or output) in '%s': %s"
+                     % (name, (section or "top")[:40], item[:100]))
+    return found
+
+
 def main(argv):
-    folder = os.path.join(ROOT, "practices")
-    pages = argv[1:] or sorted(os.path.join(folder, f) for f in os.listdir(folder)
+    args = argv[1:]
+    body = None
+    if "--body" in args:
+        i = args.index("--body")
+        if i + 1 >= len(args):
+            print("practice-claims: FAIL --body needs a file")
+            return 1
+        body = args[i + 1]
+        del args[i:i + 2]
+    docs = "--docs" in args
+    args = [a for a in args if a != "--docs"]
+    found, checked = [], 0
+    if body is not None:
+        try:
+            with open(body, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as e:
+            text, found = "", ["cannot read the body file (%s)" % e.strerror]
+        if not found and not re.search(r"^(?:#{1,6}\s+|\*\*)[^\n]*\bevidence\b", text, re.I | re.M):
+            found.append("pull request body has no Evidence section")
+        found += check_anchors("PR body", text, evidence_only=True)
+        checked += 1
+    else:
+        folder = os.path.join(ROOT, "practices")
+        pages = args or sorted(os.path.join(folder, f) for f in os.listdir(folder)
                                if f.endswith(".md") and f != "README.md")
-    found = [] if pages else ["no practice pages found to check"]
-    for p in pages:
-        with open(p, encoding="utf-8") as fh:
-            found += check_page(os.path.basename(p), fh.read())
+        if not pages:
+            found.append("no practice pages found to check")
+        for p in pages:
+            with open(p, encoding="utf-8") as fh:
+                found += check_page(os.path.basename(p), fh.read())
+        checked += len(pages)
+    if docs:
+        folder = os.path.join(ROOT, "docs")
+        for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            if f.endswith(".md"):
+                with open(os.path.join(folder, f), encoding="utf-8") as fh:
+                    found += check_anchors("docs/" + f, fh.read(), evidence_only=False)
+                checked += 1
     for f in found:
         print("practice-claims: " + f)
-    print("practice-claims: %s; %d page(s) checked" % ("FAIL %d finding(s)" % len(found) if found else "OK", len(pages)))
+    print("practice-claims: %s; %d page(s) checked" % ("FAIL %d finding(s)" % len(found) if found else "OK", checked))
     return 1 if found else 0
 
 

@@ -204,3 +204,56 @@ class PracticeClaims(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def body_check(text):
+    return pc.check_anchors("PR body", text, evidence_only=True)
+
+
+class ClaimsCarryAnchors(unittest.TestCase):
+    """Retro #4 (31 Dec): built / tested / enforced / covers in Evidence or docs/ need an anchor in the same item."""
+
+    def test_unanchored_claim_in_evidence_fails(self):
+        self.assertEqual(len(body_check("## Evidence\n- The parser is tested and covers every case.\n")), 1)
+
+    def test_each_anchor_kind_passes(self):
+        for item in ("- tested in `tests/test_practice_claims.py::PracticeClaims.test_repo_pages_pass`",
+                     "- built in `scripts/practice-claims.py`",
+                     "- tested: https://github.com/aleksey-agent-practices/agent-practices/actions/runs/123",
+                     "- tested on the head:\n\n```\nOK\n```"):
+            self.assertEqual(body_check("## Evidence\n" + item + "\n"), [], item)
+
+    def test_a_missing_file_or_test_is_no_anchor(self):
+        self.assertEqual(len(body_check("## Evidence\n- built in `scripts/nope.py`\n")), 1)
+        self.assertEqual(len(body_check("## Evidence\n- tested by `tests/test_practice_claims.py::X.test_nope`\n")), 1)
+
+    def test_negations_quotes_and_not_verified_pass(self):
+        for item in ("- Not tested on the Mac.", "- untested on Linux", "- the rule names \"built\" and \"tested\"",
+                     "- the `--covers` flag", "- Not verified: the live run is tested only after merge."):
+            self.assertEqual(body_check("## Evidence\n" + item + "\n"), [], item)
+
+    def test_only_evidence_sections_are_read_in_a_body(self):
+        self.assertEqual(body_check("## What changes\n- tested everywhere\n## Evidence\n- OK in `scripts/practice-claims.py`\n"), [])
+
+    def test_claims_inside_fences_and_tables_are_not_read(self):
+        self.assertEqual(body_check("## Evidence\n```\nall tested\n```\n| check | covers |\n|---|---|\n"), [])
+
+    def test_open_fence_fails(self):
+        self.assertEqual(len(body_check("## Evidence\n```\ntested\n")), 1)
+
+    def test_docs_mode_reads_every_section(self):
+        self.assertEqual(len(pc.check_anchors("docs/x.md", "# Notes\n- enforced by CI\n", evidence_only=False)), 1)
+
+    def test_cli_body_needs_an_evidence_section(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as fh:
+            fh.write("## What changes\n- a thing\n")
+        try:
+            r = subprocess.run([sys.executable, "-I", SCRIPT, "--body", fh.name], capture_output=True, text=True)
+        finally:
+            os.unlink(fh.name)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no Evidence section", r.stdout)
+
+    def test_cli_docs_pass_on_this_repo(self):
+        r = subprocess.run([sys.executable, "-I", SCRIPT, "--docs"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)

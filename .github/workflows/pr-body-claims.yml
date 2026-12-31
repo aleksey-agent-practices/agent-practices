@@ -1,0 +1,26 @@
+name: pr-body-claims
+
+# Claims carry anchors (retro #4): a pull request body's Evidence may say built, tested, enforced or covers
+# only with a file, a test, a run link or output in the same item. It runs again when the body is edited.
+# No secrets and no write token: the body is untrusted input and reaches the script only as a file.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-body-claims:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Evidence claims carry anchors
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          python3 -I scripts/practice-claims.py --body "$RUNNER_TEMP/pr-body.md"
