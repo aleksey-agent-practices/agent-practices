@@ -64,6 +64,23 @@ jobs:
           head=$(scripts/web-merge-head.sh "$GITHUB_SHA")
           python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range" ${head:+--web-merge-head "$head"}
 
+  # Retro #5 (31 Dec): a pull request labelled correction, or one that changes a guard or a test standard, adds a
+  # row to docs/corrections.md in the same pull request. Labels are read at the run; re-push after adding one.
+  ledger:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: A guard or correction change adds a ledger row
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: python3 -I scripts/ledger-lint.py --base "$BASE_SHA" --labels "$LABELS"
+
   tests:
     runs-on: ubuntu-latest
     steps:
@@ -77,6 +94,8 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Practice claims
         run: python3 -I scripts/practice-claims.py
+      - name: Corrections ledger rows point at real checks
+        run: python3 -I scripts/ledger-lint.py
       - name: Shellcheck
         run: shellcheck install.sh scripts/check-fork-pr.sh
       - name: Report-card examples
