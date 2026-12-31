@@ -534,6 +534,56 @@ class Mutate(unittest.TestCase):
         finally:
             r.close()
 
+    def test_guard_only_skips_a_file_that_is_not_a_guard(self):
+        util = "def size(x):\n    if x > 10:\n        return 2\n    return 0\n"
+        r = Repo(base={"hooks/push_guard.py": GUARD_BASE, "lib/util.py": "X = 1\n", "tests/test_x.py": NOOP_TEST},
+                 head={"hooks/push_guard.py": GUARD_HEAD, "lib/util.py": util})
+        try:
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--guard-only", "--", *self.UNITTEST)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            got = rows(p.stdout)
+            self.assertTrue(got)
+            self.assertEqual({k.split(":")[0] for k in got}, {"hooks/push_guard.py"}, p.stdout)
+            self.assertIn("- lib/util.py: not a guard file, skipped (--guard-only)", p.stdout)
+        finally:
+            r.close()
+
+    def test_a_budget_used_up_on_a_guard_mutant_fails_closed(self):
+        r = Repo("")
+        try:
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "3", "--budget", "0", "--", *self.UNITTEST)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            got = rows(p.stdout)
+            self.assertEqual(len(got), 3, p.stdout)
+            self.assertEqual(set(got.values()), {"not judged (the budget of 0s is used up; guard file: fails closed)"})
+            self.assertIn("- budget: 3 guard mutant(s) not judged, 0 not sampled", p.stdout)
+        finally:
+            r.close()
+
+    def test_a_budget_used_up_on_other_files_only_reports(self):
+        util = "def size(x):\n    if x > 10:\n        return 2\n    return 0\n"
+        r = Repo(base={"lib/util.py": "X = 1\n", "tests/test_x.py": NOOP_TEST}, head={"lib/util.py": util})
+        try:
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "3", "--budget", "0", "--", *self.UNITTEST)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            got = rows(p.stdout)
+            self.assertEqual(len(got), 3, p.stdout)
+            self.assertEqual(set(got.values()), {"not sampled (the budget of 0s is used up)"})
+            self.assertIn("- budget: 0 guard mutant(s) not judged, 3 not sampled", p.stdout)
+        finally:
+            r.close()
+
+    def test_guard_files_run_first_within_the_budget(self):
+        util = "def size(x):\n    if x > 10:\n        return 2\n    return 0\n"
+        r = Repo(base={"a/util.py": "X = 1\n", "z_guard.py": GUARD_BASE, "tests/test_x.py": NOOP_TEST},
+                 head={"a/util.py": util, "z_guard.py": GUARD_HEAD})
+        try:
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "2", "--", *self.UNITTEST)
+            order = [k.split(":")[0] for k in rows(p.stdout)]
+            self.assertEqual(order, ["z_guard.py", "z_guard.py", "a/util.py", "a/util.py"], p.stdout)
+        finally:
+            r.close()
+
 
 class Workflow(unittest.TestCase):
     def mutants_job(self):
@@ -553,6 +603,14 @@ class Workflow(unittest.TestCase):
         for l in runs:
             self.assertNotIn("|", l)
             self.assertIn('--summary "$GITHUB_STEP_SUMMARY"', l)
+
+    def test_the_mutants_job_gates_guard_files_within_a_budget(self):
+        job = self.mutants_job()
+        self.assertIn("    timeout-minutes: 15", job)
+        run = [l for l in job if "skills/verify/mutate.py" in l]
+        self.assertEqual(len(run), 1, job)
+        self.assertIn(" --guard-only --budget 600 ", run[0])
+        self.assertTrue(run[0].endswith(" -- auto"), run[0])
 
     def test_the_mutants_job_reads_only(self):
         job = self.mutants_job()
