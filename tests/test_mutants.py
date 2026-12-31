@@ -41,6 +41,7 @@ STRONG_TEST = textwrap.dedent('''\
             self.assertIs(push_guard.allowed('git push origin dev'), True)
             self.assertIs(push_guard.allowed('main'), True)
     ''')
+NOOP_TEST = "import unittest\n\n\nclass Noop(unittest.TestCase):\n    def test_nothing(self):\n        pass\n"
 EXTRA_TESTS = TEST_BASE.split("\n\nclass Old")[0] + STRONG_TEST.replace("Strong", "Extra")
 
 
@@ -296,41 +297,45 @@ class Mutate(unittest.TestCase):
         finally:
             r.close()
 
-    def triage_refused(self, text):
+    def triage_refused(self, text, why):
         r = Repo(head={"hooks/push_guard.py": GUARD_HEAD, "tests/test_extra.py": EXTRA_TESTS})
         try:
             r.write("triage.txt", text)
             p = r.run("mutate.py", "--base", r.base, "--triage", "triage.txt", "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
-            self.assertIn("mutate: triage line 1:", p.stderr)
+            self.assertIn("mutate: triage line 1: ", p.stderr)
+            self.assertIn(why, p.stderr)
             return p
         finally:
             r.close()
 
     def test_triage_naming_a_missing_test_is_refused(self):
-        self.triage_refused("hooks/push_guard.py:2: boolop: test: tests/test_extra.py::Extra.test_nope\n")
-        self.triage_refused("hooks/push_guard.py:2: boolop: test: tests/test_gone.py::Extra.test_all\n")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: test: tests/test_extra.py::Extra.test_nope\n", "does not exist")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: test: tests/test_gone.py::Extra.test_all\n", "does not exist")
 
     def test_triage_with_any_text_after_test_is_refused(self):
-        self.triage_refused("hooks/push_guard.py:2: boolop: test: yes it is tested\n")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: test: yes it is tested\n", "must name tests/")
 
     def test_triage_equivalent_needs_a_reason(self):
-        self.triage_refused("hooks/push_guard.py:2: boolop: equivalent: ok\n")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: equivalent: ok\n", "at least three words")
 
     def test_a_malformed_triage_line_is_refused(self):
-        self.triage_refused("hooks/push_guard.py:2: equivalent: no operator named here\n")
-        self.triage_refused("hooks/push_guard.py: boolop: equivalent: no line number here at all\n")
+        self.triage_refused("hooks/push_guard.py:2:8: equivalent: no operator named here\n", "not `<path>:<line>:<col>")
+        self.triage_refused("hooks/push_guard.py:2: boolop: equivalent: no column number here at all\n", "not `<path>:<line>:<col>")
+        self.triage_refused("hooks/push_guard.py: boolop: equivalent: no line number here at all\n", "not `<path>:<line>:<col>")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: survived but fine\n", "not `<path>:<line>:<col>")
 
     def test_triage_for_a_wrong_line_or_operator_does_not_clear(self):
         r = Repo("")
         try:
             bad = self._survivors(r, self.UNITTEST)
-            path_line, kind = bad[0].split(" ")
-            path, line = path_line.rsplit(":", 1)
+            where, kind = bad[0].split(" ")
+            path, line, col = where.rsplit(":", 2)
             other = "cmp" if kind != "cmp" else "boolop"
-            r.write("triage.txt", "%s:%d: %s: equivalent: a fixture with no test yet\n"
-                                  "%s:%s: %s: equivalent: a fixture with no test yet\n"
-                    % (path, int(line) + 50, kind, path, line, other))
+            r.write("triage.txt", "%s:%d:%s: %s: equivalent: a fixture with no test yet\n"
+                                  "%s:%s:%s: %s: equivalent: a fixture with no test yet\n"
+                                  "%s:%s:%d: %s: equivalent: a fixture with no test yet\n"
+                    % (path, int(line) + 50, col, kind, path, line, col, other, path, line, int(col) + 1, kind))
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertEqual(rows(p.stdout)[bad[0]], "survived (guard file: needs a test or an equivalent: line)")
@@ -349,7 +354,7 @@ class Mutate(unittest.TestCase):
     def test_a_survivor_outside_guard_files_is_report_only(self):
         util_base = "def size(x):\n    return 0\n"
         util_head = "def size(x):\n    if x > 10:\n        return 2\n    return 0\n"
-        r = Repo(base={"lib/util.py": util_base, "tests/test_util.py": "import unittest\n"},
+        r = Repo(base={"lib/util.py": util_base, "tests/test_util.py": NOOP_TEST},
                  head={"lib/util.py": util_head})
         try:
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--", *self.UNITTEST)
@@ -363,7 +368,7 @@ class Mutate(unittest.TestCase):
             r.close()
 
     def test_a_guard_named_file_outside_hooks_fails(self):
-        r = Repo(base={"scripts/push_guard.py": GUARD_BASE, "tests/test_x.py": "import unittest\n"},
+        r = Repo(base={"scripts/push_guard.py": GUARD_BASE, "tests/test_x.py": NOOP_TEST},
                  head={"scripts/push_guard.py": GUARD_HEAD})
         try:
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--", *self.UNITTEST)
@@ -383,13 +388,13 @@ class Mutate(unittest.TestCase):
     def test_only_changed_lines_are_mutated_and_test_files_never(self):
         base = "def old(x):\n    return x == 1\n"
         head = base + "\n\ndef new(x, y):\n    return x != y\n"
-        r = Repo(base={"hooks/a_guard.py": base, "lib/test_helper.py": "X = 1\n", "tests/test_a.py": "import unittest\n"},
+        r = Repo(base={"hooks/a_guard.py": base, "lib/test_helper.py": "X = 1\n", "tests/test_a.py": NOOP_TEST},
                  head={"hooks/a_guard.py": head, "lib/test_helper.py": "X = 2\n",
-                       "tests/test_a.py": "import unittest\nY = 1 == 1\n"})
+                       "tests/test_a.py": NOOP_TEST + "Y = 1 == 1\n"})
         try:
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--", *self.UNITTEST)
             got = rows(p.stdout)
-            self.assertEqual(sorted(k.split(" ")[0] for k in got), ["hooks/a_guard.py:6"] * 2, p.stdout)
+            self.assertEqual(sorted(k.split(" ")[0].rsplit(":", 1)[0] for k in got), ["hooks/a_guard.py:6"] * 2, p.stdout)
         finally:
             r.close()
 
@@ -435,7 +440,7 @@ class Mutate(unittest.TestCase):
             r.close()
 
     def test_an_unparsable_guard_file_fails_and_other_files_are_reported(self):
-        r = Repo(base={"hooks/push_guard.py": GUARD_BASE, "lib/util.py": "X = 1\n", "tests/test_x.py": "import unittest\n"},
+        r = Repo(base={"hooks/push_guard.py": GUARD_BASE, "lib/util.py": "X = 1\n", "tests/test_x.py": NOOP_TEST},
                  head={"hooks/push_guard.py": "def allowed(cmd:\n", "lib/util.py": "X = (\n"})
         try:
             p = r.run("mutate.py", "--base", r.base, "--", sys.executable, "-c", "pass")
@@ -541,7 +546,7 @@ class Workflow(unittest.TestCase):
     def test_the_mutants_job_reports_without_a_pipe(self):
         """A pipe into tee would hide the verifier's exit code (no pipefail), so the job could never fail."""
         job = self.mutants_job()
-        runs = [l for l in job if l.strip().startswith("run:")]
+        runs = [l for l in job if l.strip().startswith("run: ")]
         self.assertEqual(len(runs), 2, job)
         for l in runs:
             self.assertNotIn("|", l)
