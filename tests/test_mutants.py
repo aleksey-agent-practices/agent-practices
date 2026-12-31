@@ -7,6 +7,7 @@ import ast
 import importlib.util
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
@@ -106,8 +107,24 @@ def rows(stdout):
         if line.startswith("- `"):
             where, rest = line[3:].split("` ", 1)
             kind, result = rest.split(": ", 1)
-            out["%s %s" % (where, kind)] = result
+            out["%s %s" % (where, kind.split(" ")[0])] = result
     return out
+
+
+def hashes(stdout):
+    """{"path:line:col kind": hash of the mutated text} from mutate.py's per-mutant lines."""
+    out = {}
+    for line in stdout.splitlines():
+        m = re.match(r"^- `([^`]+)` (\w+) \(([0-9a-f]{12})\): ", line)
+        if m:
+            out["%s %s" % (m[1], m[2])] = m[3]
+    return out
+
+
+def entry(key, digest, rest, where=None):
+    """A triage line for the mutant `key` ("path:line:col kind")."""
+    at, kind = key.split(" ")
+    return "%s: %s: %s: %s\n" % (where or at, kind, digest, rest)
 
 
 class RedOnBase(unittest.TestCase):
@@ -215,6 +232,27 @@ class RedOnBase(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("Fixture.test_x` | CANNOT JUDGE: RuntimeError", p.stdout)
 
+    def test_an_assertion_in_setup_or_teardown_cannot_be_judged(self):
+        for hook in ("setUp", "tearDown"):
+            fixture = ("\n\nclass Fixture(unittest.TestCase):\n    def %s(self):\n        self.assertTrue(False, 'fixture')\n\n"
+                       "    def test_x(self):\n        pass\n" % hook)
+            p = self.check(fixture)
+            self.assertEqual(p.returncode, 1, hook + p.stdout + p.stderr)
+            self.assertIn("Fixture.test_x` | CANNOT JUDGE: an assertion outside the test body", p.stdout, hook)
+
+    def test_a_failing_subtest_is_red(self):
+        sub = ("\n\nclass Sub(unittest.TestCase):\n    def test_cases(self):\n        for c in ('git push origin main',):\n"
+               "            with self.subTest(c=c):\n                self.assertFalse(push_guard.allowed(c))\n")
+        p = self.check(sub)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Sub.test_cases` | red on base |", p.stdout)
+
+    def test_an_import_of_a_name_missing_in_head_too_cannot_be_judged(self):
+        test = TEST_BASE.replace("import push_guard\n", "import push_guard\nfrom push_guard import NOT_ANYWHERE\n")
+        p = self.check(head={"hooks/push_guard.py": GUARD_HEAD, "tests/test_push_guard.py": test + RED_TEST})
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("New.test_push_main` | CANNOT JUDGE: ImportError", p.stdout)
+
     def test_a_skip_on_base_cannot_be_judged(self):
         skip = "\n\nclass Skips(unittest.TestCase):\n    @unittest.skipUnless(hasattr(push_guard, 'NEW'), 'needs the new code')\n    def test_new(self):\n        self.assertTrue(push_guard.NEW)\n"
         p = self.check(skip)
@@ -254,8 +292,8 @@ class Mutate(unittest.TestCase):
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             bad = [k for k, v in rows(p.stdout).items() if v == "survived (guard file: needs a test or an equivalent: line)"]
             self.assertTrue(bad, p.stdout)
-            r.write("triage.txt", "".join("%s: %s: equivalent: a fixture with no test yet\n" % tuple(k.split(" "))
-                                          for k in bad))
+            h = hashes(p.stdout)
+            r.write("triage.txt", "".join(entry(k, h[k], "equivalent: a fixture with no test yet") for k in bad))
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             for k in bad:
@@ -265,8 +303,10 @@ class Mutate(unittest.TestCase):
             r.close()
 
     def _survivors(self, r, cmd):
+        """{"path:line:col kind": hash} of the survivors."""
         p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--", *cmd)
-        return [k for k, v in rows(p.stdout).items() if v.startswith("survived")]
+        h = hashes(p.stdout)
+        return {k: h.get(k) for k, v in rows(p.stdout).items() if v.startswith("survived")}
 
     def test_triage_by_a_test_that_kills_the_mutant_clears_it(self):
         r = Repo(head={"hooks/push_guard.py": GUARD_HEAD, "tests/test_extra.py": EXTRA_TESTS})
@@ -274,8 +314,8 @@ class Mutate(unittest.TestCase):
             cmd = (sys.executable, "-m", "unittest", "tests.test_push_guard")  # the narrow command misses test_extra
             bad = self._survivors(r, cmd)
             self.assertTrue(bad)
-            r.write("triage.txt", "".join("- %s: %s: test: tests/test_extra.py::Extra.test_all\n" % tuple(k.split(" "))
-                                          for k in bad))
+            r.write("triage.txt", "".join("- " + entry(k, h, "test: tests/test_extra.py::Extra.test_all")
+                                          for k, h in bad.items()))
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *cmd)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             for k in bad:
@@ -289,12 +329,29 @@ class Mutate(unittest.TestCase):
             cmd = (sys.executable, "-m", "unittest", "tests.test_push_guard")
             bad = self._survivors(r, cmd)
             self.assertTrue(bad)
-            r.write("triage.txt", "".join("%s: %s: test: tests/test_push_guard.py::Old.test_ls\n" % tuple(k.split(" "))
-                                          for k in bad))
+            r.write("triage.txt", "".join(entry(k, h, "test: tests/test_push_guard.py::Old.test_ls")
+                                          for k, h in bad.items()))
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *cmd)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("survived (guard file: tests/test_push_guard.py::Old.test_ls does not kill it)",
-                          rows(p.stdout)[bad[0]])
+                          rows(p.stdout)[sorted(bad)[0]])
+        finally:
+            r.close()
+
+    def test_triage_by_a_test_that_fails_on_the_pristine_code_does_not_clear(self):
+        broken = EXTRA_TESTS + "\n\nclass Broken(unittest.TestCase):\n    def test_always(self):\n        self.fail('broken')\n"
+        r = Repo(head={"hooks/push_guard.py": GUARD_HEAD, "tests/test_extra.py": broken})
+        try:
+            cmd = (sys.executable, "-m", "unittest", "tests.test_push_guard")
+            bad = self._survivors(r, cmd)
+            self.assertTrue(bad)
+            r.write("triage.txt", "".join(entry(k, h, "test: tests/test_extra.py::Broken.test_always")
+                                          for k, h in bad.items()))
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *cmd)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            for k in bad:
+                self.assertEqual(rows(p.stdout)[k], "survived (guard file: tests/test_extra.py::Broken.test_always "
+                                                    "fails on the pristine code, so it proves nothing)")
         finally:
             r.close()
 
@@ -311,36 +368,66 @@ class Mutate(unittest.TestCase):
             r.close()
 
     def test_triage_naming_a_missing_test_is_refused(self):
-        self.triage_refused("hooks/push_guard.py:2:8: boolop: test: tests/test_extra.py::Extra.test_nope\n", "does not exist")
-        self.triage_refused("hooks/push_guard.py:2:8: boolop: test: tests/test_gone.py::Extra.test_all\n", "does not exist")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: 0123456789ab: test: tests/test_extra.py::Extra.test_nope\n", "does not exist")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: 0123456789ab: test: tests/test_gone.py::Extra.test_all\n", "does not exist")
 
     def test_triage_with_any_text_after_test_is_refused(self):
-        self.triage_refused("hooks/push_guard.py:2:8: boolop: test: yes it is tested\n", "must name tests/")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: 0123456789ab: test: yes it is tested\n", "must name tests/")
 
     def test_triage_equivalent_needs_a_reason(self):
-        self.triage_refused("hooks/push_guard.py:2:8: boolop: equivalent: ok\n", "at least three words")
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: 0123456789ab: equivalent: ok\n", "at least three words")
 
     def test_a_malformed_triage_line_is_refused(self):
-        self.triage_refused("hooks/push_guard.py:2:8: equivalent: no operator named here\n", "not `<path>:<line>:<col>")
-        self.triage_refused("hooks/push_guard.py:2: boolop: equivalent: no column number here at all\n", "not `<path>:<line>:<col>")
-        self.triage_refused("hooks/push_guard.py: boolop: equivalent: no line number here at all\n", "not `<path>:<line>:<col>")
-        self.triage_refused("hooks/push_guard.py:2:8: boolop: survived but fine\n", "not `<path>:<line>:<col>")
+        why = "not `<path>:<line>:<col>: <kind>: <hash>:"
+        self.triage_refused("hooks/push_guard.py:2:8: 0123456789ab: equivalent: no operator named here\n", why)
+        self.triage_refused("hooks/push_guard.py:2: boolop: 0123456789ab: equivalent: no column number here\n", why)
+        self.triage_refused("hooks/push_guard.py: boolop: 0123456789ab: equivalent: no line number here at all\n", why)
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: 0123456789ab: survived but fine\n", why)
+        self.triage_refused("hooks/push_guard.py:2:8: boolop: equivalent: no hash named here at all\n", why)
 
-    def test_triage_for_a_wrong_line_or_operator_does_not_clear(self):
+    def test_triage_for_a_wrong_path_operator_or_hash_does_not_clear(self):
         r = Repo("")
         try:
             bad = self._survivors(r, self.UNITTEST)
             self.assertTrue(bad)
-            where, kind = bad[0].split(" ")
-            path, line, col = where.rsplit(":", 2)
+            key = sorted(bad)[0]
+            at, kind = key.split(" ")
             other = "cmp" if kind != "cmp" else "boolop"
-            r.write("triage.txt", "%s:%d:%s: %s: equivalent: a fixture with no test yet\n"
-                                  "%s:%s:%s: %s: equivalent: a fixture with no test yet\n"
-                                  "%s:%s:%d: %s: equivalent: a fixture with no test yet\n"
-                    % (path, int(line) + 50, col, kind, path, line, col, other, path, line, int(col) + 1, kind))
+            why = "equivalent: a fixture with no test yet"
+            r.write("triage.txt", entry(key, bad[key], why, where="hooks/other_guard.py" + at[len("hooks/push_guard.py"):])
+                    + entry("%s %s" % (at, other), bad[key], why) + entry(key, "%012x" % (int(bad[key], 16) ^ 1), why))
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            self.assertEqual(rows(p.stdout)[bad[0]], "survived (guard file: needs a test or an equivalent: line)")
+            self.assertEqual(rows(p.stdout)[key], "survived (guard file: needs a test or an equivalent: line)")
+        finally:
+            r.close()
+
+    def test_the_line_and_column_of_a_triage_entry_are_only_a_hint(self):
+        r = Repo("")
+        try:
+            bad = self._survivors(r, self.UNITTEST)
+            key = sorted(bad)[0]
+            at, kind = key.split(" ")
+            path, line, col = at.rsplit(":", 2)
+            moved = "%s:%d:%d" % (path, int(line) + 7, int(col) + 3)
+            r.write("triage.txt", entry(key, bad[key], "equivalent: a fixture with no test yet", where=moved))
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *self.UNITTEST)
+            self.assertEqual(rows(p.stdout)[key], "survived (triaged: equivalent)", p.stdout)
+        finally:
+            r.close()
+
+    def test_an_edit_to_the_expression_voids_an_equivalent_entry(self):
+        r = Repo("")
+        try:
+            bad = self._survivors(r, self.UNITTEST)
+            key = next(k for k in sorted(bad) if k.endswith(" boolop"))
+            r.write("triage.txt", entry(key, bad[key], "equivalent: a fixture with no test yet"))
+            r.write("hooks/push_guard.py", GUARD_HEAD.replace('"main"', '"mast"'))  # same length, same line:col
+            r.git("commit", "-qam", "edit the condition")
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *self.UNITTEST)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertEqual(rows(p.stdout)[key], "survived (guard file: needs a test or an equivalent: line)")
+            self.assertNotEqual(hashes(p.stdout)[key], bad[key])
         finally:
             r.close()
 
@@ -584,6 +671,71 @@ class Mutate(unittest.TestCase):
         finally:
             r.close()
 
+    def test_a_quoted_or_spaced_guard_path_is_mutated(self):
+        names = ["hooks/gr\u00fc\u00dfe.py", "hooks/my guard.py"]
+        r = Repo(base={**{n: GUARD_BASE for n in names}, "tests/test_x.py": NOOP_TEST},
+                 head={n: GUARD_HEAD for n in names})
+        try:
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "2", "--", *self.UNITTEST)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertEqual(sorted({k.rsplit(":", 2)[0] for k in rows(p.stdout)}), sorted(names), p.stdout)
+        finally:
+            r.close()
+
+    def test_an_operator_on_a_continuation_line_is_mutated(self):
+        base = 'def allowed(cmd):\n    return not ("push" in cmd and\n                "main" in cmd)\n'
+        head = base.replace('"main" in cmd)', '"main" in cmd.split())')
+        r = Repo(base={"hooks/push_guard.py": base, "tests/test_x.py": NOOP_TEST}, head={"hooks/push_guard.py": head})
+        try:
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--", *self.UNITTEST)
+            kinds = {k.split(" ")[1] for k in rows(p.stdout) if k.startswith("hooks/push_guard.py:2:")}
+            self.assertEqual(kinds, {"ret", "not", "boolop"}, p.stdout)  # nodes that start on line 2, span line 3
+        finally:
+            r.close()
+
+    def test_a_mutant_that_does_not_round_trip_is_skipped(self):
+        m = load(self, "mutate.py")
+        src = 'X = f"{1=}"\n'  # the debug text "1=" would change with the value, so the splice gives another tree
+        tree = ast.parse(src)
+        idx = next(i for i, (kind, _, _) in enumerate(m.sites(tree)) if kind == "int")
+        self.assertIsNone(m.mutant(src, tree, idx))
+        r = Repo(base={"hooks/push_guard.py": GUARD_BASE, "tests/test_x.py": NOOP_TEST},
+                 head={"hooks/push_guard.py": GUARD_BASE + src})
+        try:
+            p = r.run("mutate.py", "--base", r.base, "--", *self.UNITTEST)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(list(rows(p.stdout).values()), ["skipped (the mutant does not parse back or compile)"])
+        finally:
+            r.close()
+
+    def test_a_budget_cut_mid_run_is_never_a_kill(self):
+        r = Repo("")
+        try:
+            r.write("slow.py", "import time\nif open('hooks/push_guard.py').read() != %r:\n    time.sleep(30)\n"
+                    % GUARD_HEAD)
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "1", "--budget", "3", "--", sys.executable, "slow.py")
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertEqual(list(rows(p.stdout).values()),
+                             ["not judged (the budget of 3s is used up; guard file: fails closed)"], p.stdout)
+        finally:
+            r.close()
+
+    def test_guard_files_get_the_budget_before_other_files(self):
+        util = "def size(x):\n    if x > 10:\n        return 2\n    return 0\n"
+        r = Repo(base={"a/util.py": "X = 1\n", "z_guard.py": GUARD_BASE, "tests/test_x.py": NOOP_TEST},
+                 head={"a/util.py": util, "z_guard.py": GUARD_HEAD})
+        try:
+            r.write("slow.py", "import sys, time\nif open('z_guard.py').read() != %r or open('a/util.py').read() != %r:\n"
+                    "    time.sleep(3)\n    sys.exit(1)\n" % (GUARD_HEAD, util))
+            p = r.run("mutate.py", "--base", r.base, "--per-file", "1", "--budget", "4", "--", sys.executable, "slow.py")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            got = rows(p.stdout)
+            self.assertEqual([v for k, v in got.items() if k.startswith("z_guard.py")], ["killed"], p.stdout)
+            self.assertEqual([v for k, v in got.items() if k.startswith("a/util.py")],
+                             ["not sampled (the budget of 4s is used up)"], p.stdout)
+        finally:
+            r.close()
+
 
 class Workflow(unittest.TestCase):
     def mutants_job(self):
@@ -617,6 +769,8 @@ class Workflow(unittest.TestCase):
         i = job.index("    permissions:")
         self.assertEqual(job[i + 1].strip(), "contents: read")
         self.assertNotIn("secrets.", "\n".join(job))
+        self.assertIn("    if: github.event_name == 'pull_request'", job)
+        self.assertIn("        shell: bash", job)
 
 
 class EvidenceNeedsMutants(unittest.TestCase):
