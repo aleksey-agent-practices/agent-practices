@@ -687,17 +687,199 @@ class ForkCheck(unittest.TestCase):
             self.assertEqual(allow_missing_violations(text), [], name)
 
 
+# A small, strict reader for the workflow forms this repository uses (the stdlib has no YAML parser). It reads
+# only what the rule needs: the top-level `on:` (scalar, flow list, flow map, block list or block map) and each
+# job's own job-level `if:`. It fails closed: an `on:` it cannot read counts as push-capable, a job is exempt only
+# when its job-level `if:` is exactly `github.event_name == 'pull_request'`, and a `jobs:` block it cannot read
+# raises WorkflowUnreadable (the test errors; it never passes).
+PR_ONLY_EVENTS = {"pull_request", "pull_request_target"}  # every other trigger can run on main without a PR
+PR_ONLY_IF = re.compile(r"github\.event_name\s*==\s*'pull_request'")
+EVENT = re.compile(r"[a-z_]+")
+KEY = re.compile(r"([A-Za-z_][\w-]*):(?:\s+(.*))?")
+BLOCK_SCALAR = re.compile(r"(?:^|:\s|-\s)[|>][-+0-9]*$")
+
+
+class WorkflowUnreadable(ValueError):
+    pass
+
+
+def _strip_comment(s):
+    """s without its YAML comment, and whether every quote it opened was closed. A quote opens a scalar only at
+    the scalar's start; `#` starts a comment at the line start or after a space, outside quotes."""
+    quote, start, i = None, True, 0
+    while i < len(s):
+        c = s[i]
+        if quote:
+            if quote == '"' and c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                if quote == "'" and s[i + 1:i + 2] == "'":
+                    i += 2
+                    continue
+                quote, start = None, False
+        elif c == "#" and (i == 0 or s[i - 1] in " \t"):
+            return s[:i].rstrip(), True
+        elif c in "'\"" and start:
+            quote = c
+        elif c in "[{," or (c in ":-" and s[i + 1:i + 2] in ("", " ")):
+            start = True
+        elif c != " ":
+            start = False
+        i += 1
+    return s.rstrip(), quote is None
+
+
+def _structure(lines):
+    """(line number, indent, content, quotes closed) of each line YAML reads as structure: comments stripped,
+    blank and comment-only lines and block-scalar bodies (run: | ...) dropped."""
+    out, block = [], None
+    for n, raw in enumerate(lines):
+        body = raw.lstrip(" ")
+        indent = len(raw) - len(body)
+        if block is not None:
+            if not body.strip() or indent > block:
+                continue
+            block = None
+        if body.startswith("\t"):
+            raise WorkflowUnreadable("line %d: tab indent" % (n + 1))
+        content, closed = _strip_comment(body)
+        if not content:
+            continue
+        if indent == 0 and content in ("---", "..."):
+            raise WorkflowUnreadable("line %d: more than one YAML document" % (n + 1))
+        out.append((n, indent, content, closed))
+        if BLOCK_SCALAR.search(content):
+            block = indent
+    return out
+
+
+def _unquote(v):
+    return v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"" else v
+
+
+def _split_flow(inner):
+    """Top-level comma-separated items of a flow collection's inside, or None if brackets do not balance."""
+    items, depth, cur = [], 0, ""
+    for c in inner:
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth < 0:
+                return None
+        if c == "," and depth == 0:
+            items.append(cur.strip())
+            cur = ""
+        else:
+            cur += c
+    if depth:
+        return None
+    items.append(cur.strip())
+    return [i for i in items if i]
+
+
+def _events(value, children):
+    """The set of trigger names of `on:`, or None when the form is not one this reader knows for certain."""
+    if value:
+        if value[0] == "[" and value[-1] == "]":
+            names = _split_flow(value[1:-1])
+        elif value[0] == "{" and value[-1] == "}":
+            items = _split_flow(value[1:-1])
+            names = None if items is None else [i.split(":", 1)[0].strip() for i in items]
+        else:
+            names = [value]
+    else:
+        if not children:
+            return None
+        level = children[0][1]
+        names = []
+        for _, indent, content, closed in children:
+            if indent != level:
+                continue  # the event's own settings (branches:, types: ...)
+            m = KEY.fullmatch(content)
+            if content.startswith("- "):
+                names.append(content[2:].strip())
+            elif m:
+                names.append(m.group(1))
+            else:
+                return None
+    if names is None:
+        return None
+    names = [_unquote(n) for n in names]
+    return set(names) if names and all(EVENT.fullmatch(n) for n in names) else None
+
+
+def read_workflow(text):
+    """(events or None, [(job, exempt, code)]): exempt means its job-level if: limits it to pull_request; code is
+    the job's lines without comment-only lines. A second element `None` key holds the lines outside every job."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    struct = _structure(lines)
+    top = [k for k, s in enumerate(struct) if s[1] == 0]
+    sections = {}
+    for j, k in enumerate(top):
+        n, _, content, closed = struct[k]
+        m = KEY.fullmatch(content) or re.fullmatch(r"(['\"]on['\"]):(?:\s+(.*))?", content)
+        if not m or not closed:
+            raise WorkflowUnreadable("line %d: not a top-level key" % (n + 1))
+        name = _unquote(m.group(1))
+        if name in sections:
+            raise WorkflowUnreadable("line %d: %s: twice" % (n + 1, name))
+        end = top[j + 1] if j + 1 < len(top) else len(struct)
+        sections[name] = (m.group(2) or "", struct[k + 1:end], n, struct[end][0] if end < len(struct) else len(lines))
+    events = None
+    if "on" in sections:
+        value, children, _, _ = sections["on"]
+        events = _events(value, children)
+    if "jobs" not in sections or sections["jobs"][0]:
+        raise WorkflowUnreadable("no block jobs: key")
+    _, body, first, last = sections["jobs"]
+    if not body:
+        raise WorkflowUnreadable("jobs: is empty")
+    level = body[0][1]
+    starts = [k for k, s in enumerate(body) if s[1] == level]
+    jobs, in_jobs = [], set()
+
+    def code(a, b):
+        return "\n".join(l for l in lines[a:b] if not l.lstrip().startswith("#"))
+    for j, k in enumerate(starts):
+        n, _, content, closed = body[k]
+        m = KEY.fullmatch(content)
+        if not m or m.group(2) or not closed:
+            raise WorkflowUnreadable("line %d: not a job key" % (n + 1))
+        end = starts[j + 1] if j + 1 < len(starts) else len(body)
+        stop = body[end][0] if end < len(body) else last
+        inner = body[k + 1:end]
+        ifs = []
+        if inner:
+            key_level = inner[0][1]
+            ifs = [(c, ok) for _, ind, c, ok in inner if ind == key_level and c.split(":", 1)[0] == "if"]
+        if len(ifs) > 1:
+            raise WorkflowUnreadable("line %d: job %s has more than one if:" % (n + 1, m.group(1)))
+        exempt = False
+        if ifs and ifs[0][1]:
+            cond = ifs[0][0].split(":", 1)[1].strip()
+            w = re.fullmatch(r"\$\{\{(.*)\}\}", cond)
+            exempt = bool(PR_ONLY_IF.fullmatch((w.group(1) if w else cond).strip()))
+        jobs.append((m.group(1), exempt, code(n, stop)))
+        in_jobs.update(range(n, stop))
+    outside = "\n".join(l for i, l in enumerate(lines) if i not in in_jobs and not l.lstrip().startswith("#"))
+    return events, jobs, outside
+
+
+def push_capable(events):
+    return events is None or bool(events - PR_ONLY_EVENTS)
+
+
 def allow_missing_violations(text):
-    """Names of the jobs that can run on a push and pass an --allow-missing* flag."""
-    out = []
-    if not re.search(r"^\s+push:", text.split("jobs:")[0], re.M):
-        return out
-    for job in re.split(r"\n(?=  [\w-]+:\n)", text.split("\njobs:\n", 1)[1]):
-        if "if: github.event_name == 'pull_request'" in job:
-            continue  # never runs on a push
-        code = "\n".join(l for l in job.splitlines() if not l.strip().startswith("#"))
-        if re.search(r"--allow-missing", code):
-            out.append(job.splitlines()[0].strip().rstrip(":"))
+    """Names of the jobs that can run on main without a pull request (a push, or any trigger but pull_request and
+    pull_request_target) and pass an --allow-missing* flag; "(outside jobs)" for one in the workflow's top level."""
+    events, jobs, outside = read_workflow(text)
+    if not push_capable(events):
+        return []
+    out = [name for name, exempt, code in jobs if not exempt and "--allow-missing" in code]
+    if "--allow-missing" in outside:
+        out.append("(outside jobs)")
     return out
 
 
@@ -771,6 +953,69 @@ class PushJobReader(unittest.TestCase):
     def test_unreadable_on_counts_as_push_capable(self):
         # a YAML alias (or any form the reader does not know) fails closed: the workflow is scanned
         self.assertEqual(self.flagged(workflow("on: *events\n")), ["gate"])
+
+    def test_no_on_key_counts_as_push_capable(self):
+        self.assertEqual(self.flagged(workflow("")), ["gate"])
+
+    def test_other_triggers_count_as_push_capable(self):
+        # schedule, workflow_dispatch and the rest run on a branch (main included) without a pull request
+        self.assertEqual(self.flagged(workflow("on:\n  schedule:\n    - cron: '0 3 * * *'\n")), ["gate"])
+
+    def test_multi_line_or_quoted_if_is_not_exempt(self):
+        for job_if in (">-\n      github.event_name == 'pull_request'", "\"github.event_name == 'pull_request'\"",
+                       "github.event_name != 'pull_request'", "github.event_name == 'pull_request_target'"):
+            with self.subTest(job_if=job_if):
+                self.assertEqual(self.flagged(workflow(self.PUSH, job_if=job_if)), ["gate"])
+
+    def test_compact_step_list_if_does_not_exempt_the_job(self):
+        # a step list at the job's own key indent: `- if:` is a step's if:, not the job's
+        text = workflow(self.PUSH, steps=[]).replace(
+            "    steps:\n", "    steps:\n    - if: github.event_name == 'pull_request'\n      run: " + FLAG + "\n")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    def test_flag_outside_jobs_is_seen(self):
+        text = workflow(self.PUSH, steps=["      - run: python3 -I scripts/privacy-gate.py $ARGS"],
+                        header="name: t\nenv:\n  ARGS: --allow-missing-denylist\n")
+        self.assertEqual(self.flagged(text), ["(outside jobs)"])
+
+    def test_unreadable_jobs_raise(self):
+        for text in (workflow(self.PUSH).replace("jobs:", "jobs: {}"),  # flow form
+                     workflow(self.PUSH).replace("    runs-on:", "    if: always()\n    runs-on:").replace(
+                         "    if: always()", "    if: always()\n    if: always()"),  # two job-level if:
+                     workflow(self.PUSH).replace("  gate:", "  gate: {}"),  # a job key with a value
+                     "---\n" + workflow(self.PUSH)):  # more than one document marker
+            with self.subTest(text=text[:40]):
+                with self.assertRaises(WorkflowUnreadable):
+                    allow_missing_violations(text)
+
+    # what must stay exempt, so the rule is not simply "flag everything"
+    def test_pull_request_only_job_is_exempt(self):
+        for job_if in ("github.event_name == 'pull_request'", "${{ github.event_name == 'pull_request' }}",
+                       "github.event_name == 'pull_request'  # a trailing comment"):
+            with self.subTest(job_if=job_if):
+                self.assertEqual(self.flagged(workflow("on: [push, pull_request]\n", job_if=job_if)), [])
+
+    def test_pull_request_only_workflow_is_not_scanned(self):
+        for on in ("on: pull_request_target\n", "on:\n  pull_request:\n    types: [opened]\n",
+                   "on: [pull_request, pull_request_target]\n", "on: {pull_request: {branches: [main]}}\n"):
+            with self.subTest(on=on):
+                self.assertEqual(read_workflow(workflow(on))[0] - PR_ONLY_EVENTS, set())
+                self.assertEqual(self.flagged(workflow(on)), [])
+
+    def test_flag_in_a_comment_line_is_ignored(self):
+        steps = ["      # no --allow-missing-denylist here", "      - run: python3 -I scripts/privacy-gate.py"]
+        self.assertEqual(self.flagged(workflow(self.PUSH, steps=steps)), [])
+
+    def test_real_ci_workflow_is_read_as_expected(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
+            events, jobs, _ = read_workflow(f.read())
+        self.assertEqual(events, {"pull_request", "push"})
+        self.assertEqual([(name, exempt) for name, exempt, _ in jobs],
+                         [("privacy-gate", True), ("privacy-gate-main", False), ("tests", False)])
+        main = [code for name, _, code in jobs if name == "privacy-gate-main"][0]
+        self.assertIn("python3 -I scripts/privacy-gate.py --commits", main)  # the gate call itself was read
+        with open(os.path.join(ROOT, ".github", "workflows", "privacy-gate-target.yml")) as f:
+            self.assertEqual(read_workflow(f.read())[0], {"pull_request_target"})
 
 
 class CleanSeed(unittest.TestCase):
