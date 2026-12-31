@@ -988,6 +988,22 @@ class PushJobReader(unittest.TestCase):
                 with self.assertRaises(WorkflowUnreadable):
                     allow_missing_violations(text)
 
+    # round 2 of #10: each form the hand-written reader lost
+    def test_multi_line_plain_if_with_a_push_branch_is_not_exempt(self):
+        job_if = "github.event_name == 'pull_request'\n      || github.event_name == 'push'"
+        self.assertEqual(self.flagged(workflow(self.PUSH, job_if=job_if)), ["gate"])
+
+    def test_quoted_brace_in_a_flow_map_does_not_hide_push(self):
+        on = "on: {pull_request: {paths: ['{']}, push: {paths-ignore: ['}']}}\n"
+        self.assertEqual(self.flagged(workflow(on)), ["gate"])
+
+    def test_flag_reused_through_an_alias_is_seen_in_the_push_job(self):
+        text = ("name: t\non: [push, pull_request]\n\njobs:\n"
+                "  pr:\n    if: github.event_name == 'pull_request'\n    runs-on: ubuntu-latest\n"
+                "    steps: &gate\n      - run: " + FLAG + "\n"
+                "  main:\n    runs-on: ubuntu-latest\n    steps: *gate\n")
+        self.assertEqual(self.flagged(text), ["main"])
+
     # what must stay exempt, so the rule is not simply "flag everything"
     def test_pull_request_only_job_is_exempt(self):
         for job_if in ("github.event_name == 'pull_request'", "${{ github.event_name == 'pull_request' }}",
