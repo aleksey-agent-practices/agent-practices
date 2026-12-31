@@ -3,6 +3,7 @@
 
     gh pr view 23 --json body,headRefOid -q .body > body.md
     python3 -I evidence.py --head "$(gh pr view 23 --json headRefOid -q .headRefOid)" < body.md
+    python3 -I evidence.py --needs-mutants < body.md    # the PR changes code with branches (retro #2)
 
 Exit 0: the section is complete. Exit 1: incomplete (one line per failed rule). Exit 2: bad usage.
 It checks the shape of the evidence, not its truth: a reviewer still reads the artifacts.
@@ -11,7 +12,7 @@ HTML comments (<!-- ... -->) are ignored, so the template's guidance never count
 import re
 import sys
 
-USAGE = "usage: evidence.py [--head <sha>] < pr-body.md"
+USAGE = "usage: evidence.py [--head <sha>] [--needs-mutants] < pr-body.md"
 SHA = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE = re.compile(r"^ {0,3}(```|~~~)")
@@ -92,21 +93,40 @@ def rule_not_verified(prose, blocks, head):
     return 'no-not-verified: the Evidence section has no "Not verified" entry'
 
 
+MUTANT_LINE = re.compile(r"\b(killed|survived|equivalent)\b", re.I)
+MUTANTS_LABEL = re.compile(r"^\W*mutants?\b", re.I)
+
+
+def rule_mutants(prose, blocks, head):
+    """With --needs-mutants: a "Mutants" label in Evidence, and at least one mutant line (killed, survived or
+    equivalent) under it or in a fenced block (skills/verify/mutate.py prints that block)."""
+    lines = prose + [x for b in blocks for x in b]
+    for i, line in enumerate(lines):
+        if MUTANTS_LABEL.match(line.replace("*", "")):
+            if any(MUTANT_LINE.search(x) for x in lines[i:]):
+                return None
+            return "no-mutants: the Mutants entry lists no mutant (killed, survived or equivalent)"
+    return 'no-mutants: this PR changes code with branches; Evidence needs a "Mutants" block (skills/verify/mutate.py)'
+
+
 RULES = [rule_proof, rule_commit, rule_not_verified]
 
 
-def check(body, head=None):
+def check(body, head=None, needs_mutants=False):
     """List of failure messages; empty means complete."""
     section = evidence_section(body)
     if section is None:
         return ['missing-section: the PR body has no "## Evidence" heading']
     prose, blocks = section
-    return [msg for msg in (rule(prose, blocks, head) for rule in RULES) if msg]
+    rules = RULES + ([rule_mutants] if needs_mutants else [])
+    return [msg for msg in (rule(prose, blocks, head) for rule in rules) if msg]
 
 
 def main(argv):
     head = None
     args = list(argv)
+    needs_mutants = "--needs-mutants" in args
+    args = [x for x in args if x != "--needs-mutants"]
     if args in (["-h"], ["--help"]):
         print(USAGE)
         return 0
@@ -121,7 +141,7 @@ def main(argv):
     if sys.stdin.isatty():
         print("evidence: pipe the PR body on stdin\n" + USAGE, file=sys.stderr)
         return 2
-    failures = check(sys.stdin.read(), head)
+    failures = check(sys.stdin.read(), head, needs_mutants)
     for msg in failures:
         print(f"evidence: FAIL {msg}")
     if failures:
