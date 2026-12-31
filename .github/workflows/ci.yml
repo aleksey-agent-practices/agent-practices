@@ -66,12 +66,13 @@ jobs:
 
   # Retro #2 (31 Dec): every new or changed test must fail on the base code (red on base, "pin:" exempts), and
   # a seeded mutation sample on the changed lines must leave no untriaged survivor in a guard file
-  # (hooks/, or a file named *guard*). Survivors elsewhere are reported only. Each tool appends its own output to
-  # the job summary (--summary), so no pipe can hide its exit code.
+  # (hooks/, or a file named *guard*). CI mutates guard files only, within a 600 s budget; a guard mutant the
+  # budget does not reach fails the job. The full sample on other files runs locally for Evidence. Each tool
+  # appends its own output to the job summary (--summary), so no pipe can hide its exit code.
   mutants:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
     defaults:
@@ -90,7 +91,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: python3 -I skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --triage .mutants-triage --summary "$GITHUB_STEP_SUMMARY" -- auto
+        run: python3 -I skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --triage .mutants-triage --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto
 
   tests:
     runs-on: ubuntu-latest

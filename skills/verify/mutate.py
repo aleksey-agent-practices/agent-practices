@@ -23,6 +23,10 @@ A `test:` entry must name an existing test method, and that test is run against 
 survivor only when it kills it. A malformed or unknown triage line stops the run (exit 2); blank lines and
 lines starting with # are ignored. The triage file comes from the pull request, so its lines are part of the
 reviewed diff. A guard file that cannot be parsed fails closed. A survivor anywhere else is reported only.
+--guard-only mutates guard files only (the CI gate; the full sample is for the Evidence block). --budget SECONDS
+bounds the whole run: guard files go first, and once the budget is used up every guard mutant not yet run is
+listed as "not judged" and fails the run (never a pass for a guard mutant that did not run); a mutant of another
+file is listed as "not sampled" and does not change the exit code. A run cut short by the budget is not a kill.
 The output is a Mutants block to paste under Evidence; --summary FILE also appends it there (CI's job summary).
 Exit 0: no untriaged guard survivor. Exit 1: at least one. Exit 2: bad usage, a bad triage file, or the tests
 fail unmutated.
@@ -40,6 +44,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 CMP_SWAP = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq, ast.Lt: ast.GtE, ast.GtE: ast.Lt, ast.Gt: ast.LtE,
             ast.LtE: ast.Gt, ast.In: ast.NotIn, ast.NotIn: ast.In, ast.Is: ast.IsNot, ast.IsNot: ast.Is}
@@ -266,6 +271,7 @@ def _terminated(signum, frame):
 
 def main(argv):
     signal.signal(signal.SIGTERM, _terminated)
+    started = time.monotonic()
     ap = argparse.ArgumentParser(prog="mutate.py")
     ap.add_argument("--base", required=True)
     ap.add_argument("--seed", type=int, default=1)
@@ -273,6 +279,8 @@ def main(argv):
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--triage", help="file of '<path>:<line>:<col>: <kind>: equivalent|test: ...' lines")
     ap.add_argument("--summary", help="also append the output to this file (CI's $GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--guard-only", action="store_true", help="mutate guard files only (the CI gate)")
+    ap.add_argument("--budget", type=int, help="seconds for the whole run; guard files go first")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
@@ -293,6 +301,12 @@ def main(argv):
     except subprocess.CalledProcessError as e:
         print("mutate: git diff failed: %s" % (e.stderr or "").strip()[:200], file=sys.stderr)
         return 2
+    rows = []
+    if a.guard_only:
+        for path in sorted(p for p in files if not is_guard(p)):
+            rows.append("- %s: not a guard file, skipped (--guard-only)" % path)
+            del files[path]
+    order = sorted(files, key=lambda p: (not is_guard(p), p))  # guard files first, so a budget reaches them
     test_files = sorted(os.listdir("tests")) if os.path.isdir("tests") else []
     test_texts = {}
     for t in test_files:
@@ -321,9 +335,13 @@ def main(argv):
             print("mutate: the tests for %s fail without any mutant, so no mutant can be judged" % path,
                   file=sys.stderr)
             return 2
-    rows, bad, used = [], [], set()
-    killed = survived = 0
-    for path in sorted(files):
+    bad, used = [], set()
+    killed = survived = not_judged = not_sampled = 0
+
+    def left():
+        return None if a.budget is None else a.budget - (time.monotonic() - started)
+
+    for path in order:
         with open(path, "rb") as fh:
             pristine = fh.read()
         try:
@@ -345,12 +363,34 @@ def main(argv):
                 line = node.lineno
                 col = where.column(node.comparators[i] if kind == "cmp" else node)
                 at = "%s:%d:%d" % (path, line, col)
+                remaining = left()
+                if remaining is not None and remaining <= 0:
+                    if is_guard(path):
+                        not_judged += 1
+                        bad.append((path, line))
+                        rows.append("- `%s` %s: not judged (the budget of %ds is used up; guard file: fails closed)"
+                                    % (at, kind, a.budget))
+                    else:
+                        not_sampled += 1
+                        rows.append("- `%s` %s: not sampled (the budget of %ds is used up)" % (at, kind, a.budget))
+                    continue
                 text = mutant(src, tree, idx)
                 if text is None:
                     rows.append("- `%s` %s: skipped (the mutant does not parse back or compile)" % (at, kind))
                     continue
                 write_file(path, text.encode("utf-8"))
-                rc = run_tests(tests_for(path), a.timeout, files)
+                capped = remaining is not None and remaining < a.timeout
+                rc = run_tests(tests_for(path), max(1, int(remaining)) if capped else a.timeout, files)
+                if rc == "timeout" and capped:  # cut by the budget, not by the mutant: never a kill
+                    if is_guard(path):
+                        not_judged += 1
+                        bad.append((path, line))
+                        rows.append("- `%s` %s: not judged (the budget of %ds is used up; guard file: fails closed)"
+                                    % (at, kind, a.budget))
+                    else:
+                        not_sampled += 1
+                        rows.append("- `%s` %s: not sampled (the budget of %ds is used up)" % (at, kind, a.budget))
+                    continue
                 if rc != 0:
                     killed += 1
                     rows.append("- `%s` %s: killed%s" % (at, kind, " (timeout)" if rc == "timeout" else ""))
@@ -385,7 +425,9 @@ def main(argv):
         rows.append("- triage entry %s:%d:%d %s matched no survivor" % key)
     out = ["**Mutants** (seed %d, up to %d per changed file, base %s)" % (a.seed, a.per_file, a.base[:12]),
            "\n".join(rows) if rows else "- no mutation site on the changed lines",
-           "- %d killed, %d survived, %d untriaged in guard files" % (killed, survived, len(bad))]
+           "- %d killed, %d survived, %d untriaged in guard files" % (killed, survived, len(bad) - not_judged)]
+    if not_judged or not_sampled:
+        out.append("- budget: %d guard mutant(s) not judged, %d not sampled" % (not_judged, not_sampled))
     text = "\n".join(out) + "\n"
     sys.stdout.write(text)
     if a.summary:
