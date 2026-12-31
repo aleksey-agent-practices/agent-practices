@@ -738,8 +738,13 @@ class OptionalDenylistOnlyOnPullRequests(unittest.TestCase):
     def test_a_deny_list_present_on_a_push_is_unaffected(self):
         with tempfile.TemporaryDirectory() as d:
             path = self.clean_file(d)
-            r = gate(path, cwd=d, ci={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"})
+            push = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push"}
+            r = gate(path, cwd=d, ci=push)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            # main's job still passes the flag until #10 lands; with the secret set it must still run in full
+            r = gate("--allow-missing-denylist", path, cwd=d, ci=push)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("deny list: 1 entry from PRIVACY_DENYLIST", r.stdout)
 
 
 class CleanSeed(unittest.TestCase):
