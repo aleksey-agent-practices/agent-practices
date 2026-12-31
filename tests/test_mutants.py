@@ -288,6 +288,7 @@ class Mutate(unittest.TestCase):
         try:
             cmd = (sys.executable, "-m", "unittest", "tests.test_push_guard")
             bad = self._survivors(r, cmd)
+            self.assertTrue(bad)
             r.write("triage.txt", "".join("%s: %s: test: tests/test_push_guard.py::Old.test_ls\n" % tuple(k.split(" "))
                                           for k in bad))
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--triage", "triage.txt", "--", *cmd)
@@ -329,6 +330,7 @@ class Mutate(unittest.TestCase):
         r = Repo("")
         try:
             bad = self._survivors(r, self.UNITTEST)
+            self.assertTrue(bad)
             where, kind = bad[0].split(" ")
             path, line, col = where.rsplit(":", 2)
             other = "cmp" if kind != "cmp" else "boolop"
