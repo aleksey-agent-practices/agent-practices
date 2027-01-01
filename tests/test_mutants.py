@@ -564,7 +564,9 @@ class Mutate(unittest.TestCase):
             r.close()
 
     def test_a_tested_branch_kills_its_mutants(self):
-        r = Repo(STRONG_TEST)
+        # Only the hook changes. A changed test_push_guard.py itself matches *guard*.
+        r = Repo(base={"hooks/push_guard.py": GUARD_BASE, "tests/test_push_guard.py": TEST_BASE + STRONG_TEST},
+                 head={"hooks/push_guard.py": GUARD_HEAD})
         try:
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--", "auto")
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
