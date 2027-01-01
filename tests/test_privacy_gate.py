@@ -115,6 +115,36 @@ class PlantedCases(unittest.TestCase):
             self.assertEqual(gate(path, cwd=d).returncode, 0)
             self.assertEqual(gate(path, cwd=d, denylist_value=WORD + "*").returncode, 1)
 
+    def test_denylist_entry_catches_its_spaced_and_joined_spellings(self):
+        # A deny-list entry is a name, not a byte string: "Zq Planted" must also catch "ZqPlanted", "zq-planted"
+        # and "zq_planted", and a joined "ZqPlanted" must catch "Zq Planted" (1 Jan 2027: the joined spelling slipped).
+        spaced, joined = "Zq" + "x Planted" + "name", "Zq" + "xPlanted" + "name"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            for entry in (spaced, joined):
+                for text in ("Zq" + "xPlanted" + "name", "zq" + "x planted" + "name", "zq" + "x-planted" + "name",
+                             "zq" + "x_planted" + "name", "ZQ" + "X  PLANTED" + "NAME", "zq" + "x.planted" + "name"):
+                    with open(path, "w") as f:
+                        f.write("see " + text + " here\n")
+                    with self.subTest(entry=entry, text=text):
+                        self.assertEqual(gate(path, cwd=d, denylist_value=entry).returncode, 1)
+            with open(path, "w") as f:
+                f.write("a zq" + "xplantednamesuffix word and the separate words zq" + "x and planted" + "name\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value=spaced).returncode, 0)  # boundaries still hold
+
+    def test_a_too_short_denylist_entry_is_a_setup_error(self):
+        # 1 Jan 2027: a deny-list secret that held only "-" matched every hyphen and gave 1,520 findings on main.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w") as f:
+                f.write("clean-text\n")
+            for value in ("-", "ab", "*x*", "---", WORD + "\n-"):
+                with self.subTest(value=value):
+                    r = gate(path, cwd=d, denylist_value=value)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("too short", r.stdout + r.stderr)
+            self.assertEqual(gate(path, cwd=d, denylist_value="abc").returncode, 0)
+
     def test_method_calls_are_not_hosts(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "a.py")

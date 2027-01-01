@@ -15,7 +15,7 @@ It fails (exit 1) on:
   home-path    absolute home paths (/home/<user>, /Users/<user>, C:\\Users\\<user>)
   id           agent-tool object ids: a short type prefix (thread, project, host, section, environment,
                message), an underscore, and a random lower-case id with at least one digit
-  denylist     every line of the deny list, case-insensitive, at word boundaries
+  denylist     every line of the deny list, case-insensitive, at word boundaries, in any spacing
 --web-merge-head SHA leaves one field out of the scan: the author email (%ae) of that one commit, and only when
 it has exactly two parents and its committer name and email are exactly GitHub's web-flow identity. A web merge
 copies the merging person's account email there. The workflow passes the SHA only after scripts/web-merge-head.sh
@@ -29,7 +29,11 @@ The deny list is read from the PRIVACY_DENYLIST environment variable (one entry 
 untracked .privacy-denylist file at the repository root (or --denylist FILE). Lines starting with '#' are
 comments. An entry is literal text; an alphanumeric end of an entry must sit at a word boundary, so "abc"
 does not match "abcd", while "id_" matches "id_123". A '*' at either end drops that boundary: "abc*" matches
-"AbcClient" and "abc2", "*abc" matches "myabc". With no deny list at all the gate fails (exit 2),
+"AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so its words may be joined or split:
+"Foo Bar" and "FooBar" each match "FooBar", "Foo Bar", "foo-bar", "foo_bar" and "foo.bar" (words split at
+spaces and at a lower-to-upper case step). An entry shorter than 3 characters, not counting '*' and spaces,
+or with no letter or digit, is a setup error (exit 2), because it would match nearly every line.
+With no deny list at all the gate fails (exit 2),
 so a local run that skips the private words never looks like a full pass. --allow-missing-denylist runs
 the built-in rules alone and prints a visible notice instead (for CI before the deny-list secret exists;
 on GitHub Actions the notice is also an annotation). --no-denylist skips it silently (tests, and fork
@@ -110,6 +114,31 @@ def load_denylist(args, root):
     return clean, sources
 
 
+MIN_ENTRY = 3  # characters besides "*" and spaces, at least one a letter or digit: "-", "ab" or "---" match too much
+SEP = r"[\s_.-]*"  # between the words of a name: nothing, spaces, "_", "." or "-"
+
+
+def name_pattern(entry):
+    """A name's spellings: "Foo Bar", "FooBar", "foo-bar", "foo_bar" and "foo.bar" are one entry. Words split at
+    whitespace and at a lower-to-upper case step; the rest of the entry is matched literally."""
+    words = []
+    for chunk in entry.split():
+        words += re.split(r"(?<=[a-z0-9])(?=[A-Z])", chunk)
+    return SEP.join(re.escape(w) for w in words if w)
+
+
+def check_entries(entries):
+    """A deny-list entry shorter than MIN_ENTRY (wildcards and spaces not counted) or with no letter or digit is a
+    setup error (exit 2), never a scan. The entry itself is never printed."""
+    core = lambda e: "".join(c for c in e if c != "*" and not c.isspace())
+    short = [e for e in entries if len(core(e)) < MIN_ENTRY or not any(c.isalnum() for c in e)]
+    if short:
+        print(f"privacy-gate: {len(short)} deny-list entr{'y is' if len(short) == 1 else 'ies are'} too short "
+              f"(fewer than {MIN_ENTRY} characters, or no letter or digit); fix the deny list value (one name per line)",
+              file=sys.stderr)
+        sys.exit(2)
+
+
 def denylist_regex(entries, loose=False):
     """loose=True drops the word boundaries: in binary data a word can sit next to any byte."""
     parts = []
@@ -120,7 +149,7 @@ def denylist_regex(entries, loose=False):
             continue
         left = r"(?<![A-Za-z0-9])" if entry[0].isalnum() and not open_left and not loose else ""
         right = r"(?![A-Za-z0-9])" if entry[-1].isalnum() and not open_right and not loose else ""
-        parts.append(left + re.escape(entry) + right)
+        parts.append(left + name_pattern(entry) + right)
     return re.compile("|".join(parts), re.IGNORECASE) if parts else None
 
 
@@ -293,6 +322,7 @@ def main(argv):
               "  .privacy-denylist file (local), one private word per line. Without one the gate would check\n"
               "  nothing that matters, so it refuses to pass.", file=sys.stderr)
         return 2
+    check_entries(entries)
     deny, deny_loose = denylist_regex(entries), denylist_regex(entries, loose=True)
     findings, scanned, binaries = [], 0, 0
 
