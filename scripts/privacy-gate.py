@@ -34,6 +34,8 @@ so a local run that skips the private words never looks like a full pass. --allo
 the built-in rules alone and prints a visible notice instead (for CI before the deny-list secret exists;
 on GitHub Actions the notice is also an annotation). --no-denylist skips it silently (tests, and fork
 pull requests in CI, where the deny list must never run).
+On GitHub Actions, with no deny list loaded, both flags are refused (exit 2) unless the event is
+pull_request or pull_request_target, and option abbreviations are off, so a push to main always checks it.
 
 Deny-list hits never print the matched entry or the line, only file:line and the rule, so CI logs do not
 publish the private words the list exists to hide. Other rules print the matched text with its middle masked.
@@ -253,7 +255,8 @@ def files_under(paths):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="privacy-gate", description="Fail on private data before it is published.")
+    ap = argparse.ArgumentParser(prog="privacy-gate", description="Fail on private data before it is published.",
+                                 allow_abbrev=False)  # "--allow" or "--no-d" must not reach an optional deny list
     ap.add_argument("paths", nargs="*", help="files or folders (default: every file git tracks)")
     ap.add_argument("--staged", action="store_true", help="scan staged content (for a pre-commit hook)")
     ap.add_argument("--commits", metavar="RANGE", help="also scan the commit messages in this git range")
@@ -268,9 +271,16 @@ def main(argv):
     ap.add_argument("--hide-denylist-locations", action="store_true",
                     help="print only the count of deny-list hits, not their file:line (logs untrusted authors read)")
     args = ap.parse_args(argv)
-
     root = repo_root()
     entries, sources = load_denylist(args, root)
+    optional = [f for f, on in (("--allow-missing-denylist", args.allow_missing_denylist),
+                                ("--no-denylist", args.no_denylist)) if on]
+    if optional and not entries and os.environ.get("GITHUB_ACTIONS") == "true" and \
+            os.environ.get("GITHUB_EVENT_NAME") not in ("pull_request", "pull_request_target"):
+        print(f"privacy-gate: FAIL {optional[0]} is allowed on GitHub Actions only on pull requests "
+              f"(event: {os.environ.get('GITHUB_EVENT_NAME') or 'unknown'}). A push, schedule or manual run "
+              "must check the deny list, so it refuses to make it optional.", file=sys.stderr)
+        return 2
     skipped_note = ""
     if not entries and args.allow_missing_denylist:
         skipped_note = ("deny list SKIPPED: no PRIVACY_DENYLIST and no .privacy-denylist; only the built-in rules "
