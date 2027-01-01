@@ -240,6 +240,105 @@ class PlantedCases(unittest.TestCase):
             with self.subTest(entry=entry):
                 self.assertEqual(missed[:10], [])
 
+    def test_every_bmp_letter_in_the_entry_flags_at_least_what_main_flagged(self):
+        # Round 4 of the spacing PR: the per-code-point fold differed from the regex engine's IGNORECASE table for
+        # the dotless "\u0131" and the dotted "\u0130", so main flagged spellings this head missed. Here the entry's
+        # own letters vary: every BMP code point replaces each letter in turn, and whatever main flags must flag.
+        g = self.load_gate()
+        for entry in ["Kili" + "mor", "Zorbix" + " Quell", "*" + "vexor", "Agent" + "7"]:
+            new, old = g.DenyMatcher([entry]), self.main_rule(entry)
+            word = entry.strip("*")
+            missed = []
+            for i in range(len(word)):
+                for cp in range(0x10000):
+                    if 0xD800 <= cp <= 0xDFFF:
+                        continue
+                    text = "a " + word[:i] + chr(cp) + word[i + 1:] + " b"
+                    if old.search(text) and not new.search(text):
+                        missed.append((i, hex(cp)))
+            with self.subTest(entry=entry):
+                self.assertEqual(missed[:10], [])
+
+    def test_the_reported_case_table_spellings_flag(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["Kili" + "mor"])
+        for text in ("K\u0131l\u0131" + "mor", "K\u0130L\u0130" + "MOR", "\u212aili" + "mor", "KILI" + "MOR"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+
+    def test_combining_marks_in_any_order(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["Nh\u1ec7" + "tam"])
+        for text in ("Nh\u1ec7" + "tam", "Nhe\u0323\u0302" + "tam", "Nhe\u0302\u0323" + "tam", "Nh\u1eb9\u0302" + "tam",
+                     "NH\u1ec6" + "TAM", "nh e\u0302\u0323 " + "tam"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(m.search(text))
+        for order in ("e\u0323\u0302", "e\u0302\u0323"):  # the same in the entry
+            with self.subTest(entry=ascii(order)):
+                self.assertTrue(g.DenyMatcher(["Nh" + order + "tam"]).search("nh\u1ec7" + "tam"))
+        self.assertFalse(m.search("Nhe\u0302" + "tam"))  # a missing mark is another name
+
+    def test_hangul_composed_and_decomposed(self):
+        import unicodedata
+        g = self.load_gate()
+        word = "\ud55c\uad6d" + "\uc5b4"
+        for entry, text in ((word, unicodedata.normalize("NFD", word)), (unicodedata.normalize("NFD", word), word),
+                            (word, "\ud55c \uad6d" + "\uc5b4")):
+            with self.subTest(entry=ascii(entry), text=ascii(text)):
+                self.assertTrue(g.DenyMatcher([entry]).search("x " + text + " y"))
+        self.assertFalse(g.DenyMatcher([word]).search("\ud55c\uad6d"))
+
+    def test_leading_literal_separator(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["_" + "vexorid"])
+        for text in ("x_vexor" + "id", "a _VEXOR" + "ID b", "_vex or" + "id"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+        for text in ("vexor" + "id", "a vexor" + "id b", "-vexor" + "id"):
+            with self.subTest(text=text):
+                self.assertFalse(m.search(text))
+
+    def test_a_match_inside_a_length_changing_fold(self):
+        # "\u00df" folds to "ss" and "\ufb01" to "fi": a match may start or end inside such an expansion, and the
+        # neighbour is then the expanding character itself (not ASCII, so it does not block).
+        g = self.load_gate()
+        self.assertTrue(g.DenyMatcher(["Stra" + "sse"]).search("die Stra\u00df" + "e hier"))
+        self.assertTrue(g.DenyMatcher(["sorb" + "ix"]).search("Kla\u00df" + "orbix"))  # starts inside the "ss"
+        self.assertTrue(g.DenyMatcher(["quel" + "fi"]).search("quel" + "\ufb01"))
+        self.assertTrue(g.DenyMatcher(["quel" + "f"]).search("quel" + "\ufb01"))  # ends inside the "fi"
+        self.assertFalse(g.DenyMatcher(["Stra" + "sse"]).search("Strasse" + "nbahn"))
+
+    def test_spellings_are_caught_in_commits_staged_files_and_binary_data(self):
+        entry = "Zorbix" + " Quell"
+        spelled = "zorbix\u00a0" + "QUELL"
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                     "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "clean")
+            git("commit", "-q", "--allow-empty", "-m", "mentions " + spelled)
+            r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            with open(os.path.join(d, "s.md"), "w", encoding="utf-8") as f:
+                f.write("see zor-bix_quell\n")
+            git("add", "s.md")
+            r = gate("--staged", cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("s.md:", r.stdout)
+            for name, data in (("a.bin", b"\x00\x01xzorbix" + b"quellx\x00"),
+                               ("b.bin", b"\x00\x00" + ("Zorbix Qu" + "ell").encode("utf-16-le"))):
+                path = os.path.join(d, name)
+                with open(path, "wb") as f:
+                    f.write(data)
+                with self.subTest(name=name):
+                    r = gate(path, cwd=d, denylist_value=entry)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("1 binary scanned", r.stdout)
+                os.remove(path)
+
     def test_round_three_neighbours(self):
         g = self.load_gate()
         m = g.DenyMatcher(["morg" + "dahl"])

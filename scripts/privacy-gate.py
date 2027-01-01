@@ -15,7 +15,8 @@ It fails (exit 1) on:
   home-path    absolute home paths (/home/<user>, /Users/<user>, C:\\Users\\<user>)
   id           agent-tool object ids: a short type prefix (thread, project, host, section, environment,
                message), an underscore, and a random lower-case id with at least one digit
-  denylist     every line of the deny list, case-insensitive, at word boundaries, in any spacing
+  denylist     every line of the deny list, case-insensitive, at word boundaries, in any spacing (and always
+               at least what the plain case-insensitive match flags)
 --web-merge-head SHA leaves one field out of the scan: the author email (%ae) of that one commit, and only when
 it has exactly two parents and its committer name and email are exactly GitHub's web-flow identity. A web merge
 copies the merging person's account email there. The workflow passes the SHA only after scripts/web-merge-head.sh
@@ -131,12 +132,25 @@ def fold_char(c):
 def fold(text):
     """(folded text, origin): the text folded one code point at a time, and for each folded character the index
     of the original character it came from."""
-    out, origin = [], []
+    chars, origin = [], []
     for i, c in enumerate(text):
-        f = fold_char(c)
-        out.append(f)
-        origin.extend([i] * len(f))
-    return "".join(out), origin
+        for f in fold_char(c):
+            chars.append(f)
+            origin.append(i)
+    # Canonical ordering (Unicode 3.11): a run of combining marks is sorted by combining class, as whole-string
+    # NFD would do, so "e" + dot below + circumflex and "e" + circumflex + dot below fold to the same text.
+    i, n = 0, len(chars)
+    while i < n:
+        if unicodedata.combining(chars[i]):
+            j = i
+            while j < n and unicodedata.combining(chars[j]):
+                j += 1
+            run = sorted(zip(chars[i:j], origin[i:j]), key=lambda p: unicodedata.combining(p[0]))
+            chars[i:j], origin[i:j] = [p[0] for p in run], [p[1] for p in run]
+            i = j
+        else:
+            i += 1
+    return "".join(chars), origin
 
 
 def is_sep(c):
@@ -173,18 +187,40 @@ class Entry:
         return len(self.lead + self.skel + self.tail) < MIN_ENTRY or not any(c.isalnum() for c in self.skel)
 
 
+def literal_regex(entries, loose=False):
+    """The matcher main had before spellings were added, unchanged: each entry literally, case-insensitive (the
+    regex engine's own case table), at ASCII word boundaries. DenyMatcher always runs it first, so the gate never
+    flags less than this. loose=True drops the word boundaries: in binary data a word can sit next to any byte."""
+    parts = []
+    for entry in entries:
+        open_left, open_right = entry.startswith("*"), entry.endswith("*")
+        entry = entry.strip("*")
+        if not entry:
+            continue
+        left = r"(?<![A-Za-z0-9])" if entry[0].isalnum() and not open_left and not loose else ""
+        right = r"(?![A-Za-z0-9])" if entry[-1].isalnum() and not open_right and not loose else ""
+        parts.append(left + re.escape(entry) + right)
+    return re.compile("|".join(parts), re.IGNORECASE) if parts else None
+
+
 class DenyMatcher:
-    """Finds a deny-list entry in any spelling. The line is folded one code point at a time (keeping where each
-    folded character came from) and reduced to its skeleton the same way as each entry; the entry's skeleton is
-    found by plain substring search (linear, no per-character regex). Word boundaries are main's rule exactly:
-    the ORIGINAL character next to the match must not be an ASCII letter or digit. So anything main's matcher
-    flags, this one flags too. loose=True drops the boundaries (binary data)."""
+    """Finds a deny-list entry in any spelling. Two matchers, and a hit in either one is a finding:
+    1. literal_regex, main's matcher unchanged. So "never less than main" holds by construction, whatever corner
+       of Unicode case folding the skeleton below handles differently (dotless i, dotted I, Kelvin sign, ...).
+    2. The skeleton, which only ADDS detections: the line is folded one code point at a time (keeping where each
+       folded character came from, combining marks in canonical order) and reduced to its skeleton the same way
+       as each entry; the entry's skeleton is found by plain substring search (linear, no per-character regex).
+       Word boundaries use main's rule: the ORIGINAL character next to the match must not be an ASCII letter or
+       digit. loose=True drops the boundaries (binary data)."""
 
     def __init__(self, entries, loose=False):
+        self.literal = literal_regex(entries, loose)
         self.entries = [e for e in (Entry(x) for x in entries) if e.skel]
         self.loose = loose
 
     def search(self, text):
+        if self.literal is not None and self.literal.search(text):
+            return True
         folded, origin = fold(text)
         skel, index = skeleton(folded)
         return any(self._found(e, text, folded, origin, skel, index) for e in self.entries)
