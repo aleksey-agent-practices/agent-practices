@@ -29,11 +29,13 @@ The deny list is read from the PRIVACY_DENYLIST environment variable (one entry 
 untracked .privacy-denylist file at the repository root (or --denylist FILE). Lines starting with '#' are
 comments. An entry is literal text; an alphanumeric end of an entry must sit at a word boundary, so "abc"
 does not match "abcd", while "id_" matches "id_123". A '*' at either end drops that boundary: "abc*" matches
-"AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so any spelling of it counts: spaces,
-"_", "." and "-" inside the entry are dropped, and the text may put any of them between any two characters.
-"Foo Bar", "FooBar", "foo-bar" and "foobar" each match "FooBar", "Foo Bar", "FOO-BAR", "foo_bar" and "f.oo bar"
-(separators at the ends of an entry stay literal). An entry shorter than 3 characters, not counting '*' and spaces,
-or with no letter or digit, is a setup error (exit 2), because it would match nearly every line.
+"AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so any spelling of it counts: the entry
+and each line are both folded (NFKC, full casefold) and stripped of separators (any Unicode whitespace, format
+characters such as zero-width spaces and soft hyphens, "_", "." and "-"), and the entry is found in the line.
+"Foo Bar", "FooBar", "foo-bar" and "foobar" each match "FooBar", "Foo Bar", "FOO-BAR", "foo_bar" and "f.oo bar";
+"Straße" matches "STRASSE", and composed and decomposed accents are equal (separators at the ends of an entry
+stay literal). An entry whose folded form without separators is shorter than 3 characters or has no letter or
+digit ("-", "ab", "1.0") is a setup error (exit 2), because it would match nearly every line.
 With no deny list at all the gate fails (exit 2),
 so a local run that skips the private words never looks like a full pass. --allow-missing-denylist runs
 the built-in rules alone and prints a visible notice instead (for CI before the deny-list secret exists;
@@ -59,6 +61,7 @@ import re
 import stat
 import subprocess
 import sys
+import unicodedata
 
 ALLOWED_HOSTS = ("example.com", "example.org", "example.net", "github.com")
 
@@ -115,47 +118,99 @@ def load_denylist(args, root):
     return clean, sources
 
 
-MIN_ENTRY = 3  # characters besides "*" and spaces, at least one a letter or digit: "-", "ab" or "---" match too much
-SEP_CHARS = " \t_.-"
-SEP = r"[\s_.\-]*"  # between any two characters of a name: nothing, or spaces, "_", "." and "-"
+MIN_ENTRY = 3  # characters in an entry's skeleton plus its literal end separators, at least one a letter or digit
+ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
 
-def name_pattern(entry):
-    """One normalisation for every entry form: separators (spaces, "_", ".", "-") inside the entry are dropped,
-    and a spelling may put any run of separators between any two of its characters. So "Foo Bar", "FooBar",
-    "foo-bar", "XMLFoo", "foobar" and "Agent7" each match every joined, spaced, hyphen, underscore or dot
-    spelling of themselves, in any case and in any script. Separators at either end of the entry stay literal
-    ("id_" still needs its "_"), and any other character matches only itself."""
-    lead = len(entry) - len(entry.lstrip(SEP_CHARS))
-    tail = len(entry.rstrip(SEP_CHARS))
-    core = [c for c in entry[lead:tail] if c not in SEP_CHARS]
-    return re.escape(entry[:lead]) + SEP.join(re.escape(c) for c in core) + re.escape(entry[tail:])
+def fold(text):
+    """NFKC, full casefold, NFKC again: composed and decomposed accents, width forms, "ß"/"SS" and case all
+    compare equal."""
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+
+
+def is_sep(c):
+    """The one separator set, used on both sides: any Unicode whitespace (NBSP included), any format character
+    (zero-width space, soft hyphen, word joiner: category Cf), "_", "." and "-"."""
+    return c in "_.-" or c.isspace() or unicodedata.category(c) == "Cf"
+
+
+def skeleton(folded):
+    """(the folded text without separators, the index in the folded text of each kept character)."""
+    keep = [i for i, c in enumerate(folded) if not is_sep(c)]
+    return "".join(folded[i] for i in keep), keep
+
+
+class Entry:
+    """One deny-list entry, reduced to its skeleton. Separators at either end stay literal ("id_" still needs
+    its "_"); '*' at an end drops that end's word boundary."""
+
+    def __init__(self, raw):
+        self.open_left, self.open_right = raw.startswith("*"), raw.endswith("*")
+        core = fold(raw.strip("*"))
+        n = len(core)
+        lead = next((i for i, c in enumerate(core) if not is_sep(c)), n)
+        tail = next((n - i for i, c in enumerate(reversed(core)) if not is_sep(c)), lead)
+        self.lead, self.tail = core[:lead], core[tail:]
+        self.skel = skeleton(core[lead:tail])[0]
+
+    def too_short(self):
+        # the literal end separators count ("zz_" is a 3-character prefix entry); inner ones do not ("1.0" is 2)
+        return len(self.lead + self.skel + self.tail) < MIN_ENTRY or not any(c.isalnum() for c in self.skel)
+
+
+class DenyMatcher:
+    """Finds a deny-list entry in any spelling: the line is folded and reduced to its skeleton the same way as
+    each entry, the entry's skeleton is found by plain substring search (linear, no per-character regex), and
+    the word boundaries are checked on the folded line. loose=True drops the boundaries (binary data)."""
+
+    def __init__(self, entries, loose=False):
+        self.entries = [e for e in (Entry(x) for x in entries) if e.skel]
+        self.loose = loose
+
+    def search(self, text):
+        folded = fold(text)
+        skel, index = skeleton(folded)
+        return any(self._found(e, folded, skel, index) for e in self.entries)
+
+    def _found(self, e, folded, skel, index):
+        at = skel.find(e.skel)
+        while at != -1:
+            start, end = index[at], index[at + len(e.skel) - 1] + 1
+            if self._fits(e, folded, start, end):
+                return True
+            at = skel.find(e.skel, at + 1)
+        return False
+
+    def _fits(self, e, folded, start, end):
+        if e.lead and folded[max(0, start - len(e.lead)):start] != e.lead:
+            return False
+        if e.tail and folded[end:end + len(e.tail)] != e.tail:
+            return False
+        if self.loose:
+            return True
+        left, right = start - len(e.lead), end + len(e.tail)
+        if not e.open_left and not e.lead and e.skel[0].isalnum() and left > 0 and folded[left - 1] in ASCII_ALNUM:
+            return False
+        if not e.open_right and not e.tail and e.skel[-1].isalnum() and right < len(folded) \
+                and folded[right] in ASCII_ALNUM:
+            return False
+        return True
 
 
 def check_entries(entries):
-    """A deny-list entry shorter than MIN_ENTRY (wildcards and spaces not counted) or with no letter or digit is a
-    setup error (exit 2), never a scan. The entry itself is never printed."""
-    core = lambda e: "".join(c for c in e if c != "*" and not c.isspace())
-    short = [e for e in entries if len(core(e)) < MIN_ENTRY or not any(c.isalnum() for c in e)]
+    """A deny-list entry whose skeleton (folded, inner separators and '*' dropped) is shorter than MIN_ENTRY or has no
+    letter or digit is a setup error (exit 2), never a scan. The entry itself is never printed."""
+    short = [e for e in entries if Entry(e).too_short()]
     if short:
         print(f"privacy-gate: {len(short)} deny-list entr{'y is' if len(short) == 1 else 'ies are'} too short "
-              f"(fewer than {MIN_ENTRY} characters, or no letter or digit); fix the deny list value (one name per line)",
-              file=sys.stderr)
+              f"(fewer than {MIN_ENTRY} letters, digits or other non-separator characters, or no letter or digit); "
+              "fix the deny list value (one name per line)", file=sys.stderr)
         sys.exit(2)
 
 
 def denylist_regex(entries, loose=False):
-    """loose=True drops the word boundaries: in binary data a word can sit next to any byte."""
-    parts = []
-    for entry in entries:
-        open_left, open_right = entry.startswith("*"), entry.endswith("*")
-        entry = entry.strip("*")
-        if not entry:
-            continue
-        left = r"(?<![A-Za-z0-9])" if entry[0].isalnum() and not open_left and not loose else ""
-        right = r"(?![A-Za-z0-9])" if entry[-1].isalnum() and not open_right and not loose else ""
-        parts.append(left + name_pattern(entry) + right)
-    return re.compile("|".join(parts), re.IGNORECASE) if parts else None
+    """The deny-list matcher (kept under its old name for callers): an object with .search(text)."""
+    return DenyMatcher(entries, loose) if entries else None
 
 
 def allowed_host(host):

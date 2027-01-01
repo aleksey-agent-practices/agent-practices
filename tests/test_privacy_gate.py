@@ -158,6 +158,52 @@ class PlantedCases(unittest.TestCase):
                 f.write("an id like zz_12345 and zz12345\n")
             self.assertEqual(gate(path, cwd=d, denylist_value="zz_").returncode, 1)  # a trailing "_" stays literal
 
+    def test_unicode_spellings_on_both_sides(self):
+        # Round 2 of the spacing PR: NBSP, zero-width and format characters, decomposed accents and "ß"/"SS"
+        # were spellings one side normalised and the other did not. Each form is tried as the entry and as the text.
+        base = "Caf\u00e9 Zorq" + "uelle Stra\u00dfe"  # a made-up three-word name with an accent and a sharp s
+        forms = {
+            "composed": base,
+            "decomposed": "Cafe\u0301 Zorq" + "uelle Stra\u00dfe",
+            "nbsp": base.replace(" ", "\u00a0"),
+            "zero-width": base.replace(" ", "\u200b"),
+            "soft-hyphen": base.replace(" ", "\u00ad"),
+            "word-joiner": base.replace(" ", "\u2060"),
+            "sharp-s-upper": "CAF\u00c9 ZORQ" + "UELLE STRASSE",
+            "joined": base.replace(" ", ""),
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            for ename, entry in forms.items():
+                for tname, text in forms.items():
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("see " + text + " here\n")
+                    with self.subTest(entry=ename, text=tname):
+                        self.assertEqual(gate(path, cwd=d, denylist_value=entry).returncode, 1)
+
+    def test_inner_separators_do_not_count_toward_the_length(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w") as f:
+                f.write("version v 10 x and ab\n")
+            for value in ("1.0", "a-b", "a\u00a0b", "x\u200by"):
+                with self.subTest(value=value):
+                    self.assertEqual(gate(path, cwd=d, denylist_value=value).returncode, 2)
+
+    def test_long_near_miss_lines_scan_in_linear_time(self):
+        # A near miss on every position, with every kind of separator: one 100k-character line.
+        entry = "a " * 6 + "b"
+        line = ("a\u00a0" * 6 + "a_") * (100_000 // 14)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(line + "\n")
+            t = __import__("time").monotonic()
+            r = gate(path, cwd=d, denylist_value=entry)
+            took = __import__("time").monotonic() - t
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertLess(took, 5.0)
+
     def test_a_too_short_denylist_entry_is_a_setup_error(self):
         # 1 Jan 2027: a deny-list secret that held only "-" matched every hyphen and gave 1,520 findings on main.
         with tempfile.TemporaryDirectory() as d:
