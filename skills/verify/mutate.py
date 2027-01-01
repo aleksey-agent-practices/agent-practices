@@ -29,12 +29,12 @@ fast Python suites, so a survivor is common and the gate is kept to guard files.
 import argparse
 import ast
 import copy
-import glob
 import fnmatch
-import runpy
+import glob
 import os
 import random
 import re
+import runpy
 import shutil
 import signal
 import subprocess
@@ -225,12 +225,12 @@ def write_file(path, data):
     clear_bytecode(path)
 
 
-def run_tests(cmd, timeout, files):
+def run_tests(cmd, timeout, files, stderr=subprocess.DEVNULL):
     for f in files:
         clear_bytecode(f)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout,
                               env=env).returncode
     except subprocess.TimeoutExpired:
         return "timeout"
@@ -292,7 +292,7 @@ def main(argv):
         if tuple(tests_for(path)) in green:
             continue
         green.add(tuple(tests_for(path)))
-        if run_tests(tests_for(path), a.timeout, files) != 0:
+        if run_tests(tests_for(path), a.timeout, files, stderr=None) != 0:
             print("mutate: the tests for %s fail without any mutant, so no mutant can be judged" % path,
                   file=sys.stderr)
             return 2
