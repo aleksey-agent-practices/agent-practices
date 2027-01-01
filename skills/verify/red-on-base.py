@@ -24,10 +24,10 @@ module = os.path.splitext(os.path.basename(path))[0]
 suite = unittest.defaultTestLoader.loadTestsFromName(module + "." + name)
 result = unittest.TestResult()
 suite.run(result)
-if result.failures:
-    status = "fail"
-elif result.errors or result.testsRun != 1:
+if result.errors or result.testsRun != 1:
     status = "error"
+elif result.failures:
+    status = "fail"
 elif result.skipped:
     status = "skipped"
 elif result.expectedFailures or result.unexpectedSuccesses:

@@ -1,36 +1,26 @@
 #!/usr/bin/env python3
 """A mutation sample on a pull request's changed lines (retro #2, 31 Dec). Python stdlib only.
 
-    python3 -I skills/verify/mutate.py --base <sha> [--seed <pr>] [--per-file 10] [--summary FILE] -- <test command>
-    python3 -I skills/verify/mutate.py --base <sha> -- auto    # the test modules that name the file, else all
+    python3 -I skills/verify/mutate.py --base <sha> --guard-only --budget 600 -- auto
 
-For every changed .py file that is not a test (paths from `git diff --name-only -z`, lines from each file's own
-hunk headers), it picks up to --per-file one-site mutants on the changed lines
-(seeded, so a rerun picks the same ones); a site counts when any line it spans changed. It writes each mutant into the file, runs the test command, and
-restores the file byte for byte. A mutant is killed when the command exits 1 (a unittest failure)
-and survives when it exits 0. Operators (the kind printed per mutant): cmp (comparison swap), boolop (and <->
-or), not (`not x` -> `x`), bool (True <-> False), int (int + 1), ret (`return X` -> `return None`), if (the
-condition negated). A mutant changes only its own node's text: the rest of the file (shebang, encoding line,
-comments, line endings) stays as it is. Each mutant is parsed back and must give exactly the mutated syntax
-tree, or it is listed as skipped and a guard fails. The tests run with no bytecode cache for the mutated file (it is removed
-before every run, and PYTHONDONTWRITEBYTECODE=1 is set), so a run never imports an earlier mutant's .pyc.
+Git supplies NUL-delimited paths and per-file changed lines. Sample up to ten sites
+per file by default using the head SHA, base SHA and path. Run a fresh baseline,
+a neutral edit for guards and each mutant in separate copies of one snapshot.
+Only a previously passing test failing or raising an error kills a mutant. An
+inconclusive result or survivor on a guard fails the gate. There is no waiver.
 
-Guard paths come from the corrections ledger lint. Every guard survivor fails the run.
-Survivors elsewhere are reported only. Every unsupported guard path, absent site or runner error fails closed.
---guard-only mutates guard files only (the CI gate; the full sample is for the Evidence block). --budget SECONDS
-bounds the whole run: guard files go first, and once the budget is used up every guard mutant not yet run is
-listed as "not judged" and fails the run (never a pass for a guard mutant that did not run); a mutant of another
-file is listed as "not sampled" and does not change the exit code. A run cut short by the budget is not a kill.
-The output is a Mutants block to paste under Evidence; --summary FILE also appends it there (CI's job summary).
-Exit 0: no guard failures. Exit 1: a guard failure. Exit 2: bad usage or a bad revision.
-Based on the research sampler minimut.py (31 Dec): 26% of real mutants survived on three
-fast Python suites, so a survivor is common and the gate is kept to guard files.
+Auto selects unittest modules naming the file or matching its stem, otherwise
+discovery. Explicit python -m unittest commands use the same result recorder.
+Other commands must write JSON pairs [test id, pass|skip|fail|error] in a list
+to MUTATION_RESULTS. Process status alone is never evidence of a kill.
+These copies isolate ordinary file writes, not hostile processes on the same host.
+Exit 0: no guard failures. Exit 1: a guard failure. Exit 2: usage or revision error.
 """
 import argparse
 import ast
 import copy
 import fnmatch
-import glob
+import json
 import os
 import random
 import re
@@ -213,75 +203,140 @@ def is_guard(path):
     return any(fnmatch.fnmatch(path, pattern) for pattern in GUARDED)
 
 
-def clear_bytecode(path):
-    """Remove the cached bytecode of path, so the next import compiles the file as it is now."""
-    d, name = os.path.split(path)
-    stem = os.path.splitext(name)[0]
-    for pyc in glob.glob(os.path.join(d or ".", "__pycache__", glob.escape(stem) + ".*.pyc")):
-        try:
-            os.remove(pyc)
-        except FileNotFoundError:
-            pass
-
-
-def write_file(path, data):
-    """Replace the file's bytes in one step (a reader never sees half a file), keeping its mode."""
-    if os.path.realpath(path) != os.path.abspath(path):
-        raise OSError("refusing to replace symlink: %s" % path)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix="." + os.path.basename(path) + ".",
-                               suffix=".mutate-tmp")
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-    shutil.copymode(path, tmp)
-    os.replace(tmp, path)
-    clear_bytecode(path)
-
-
-# unittest's CLI returns 1 for both assertion failures and errors. Keep these
-# distinct, including import errors and an empty suite, for the automatic gate.
-UNITTEST = """
-import os, sys, unittest
+# The parent owns the output path. A loader or fixture failure is not an
+# observation about a test body, even if unittest reports it as an error.
+UNITTEST = r"""
+import json, os, sys, unittest
+output = os.environ.pop("MUTATION_RESULTS")
 sys.path.insert(0, os.getcwd())
-try:
-    result = unittest.main(module=None, exit=False).result
-except BaseException:
+
+class Result(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.records = []
+        self.invalid = False
+
+    def startTest(self, test):
+        super().startTest(test)
+        if isinstance(test, unittest.loader._FailedTest):
+            self.invalid = True
+        self.records.append([test.id(), None])
+
+    def addSuccess(self, test):
+        self.mark(test, "pass")
+        super().addSuccess(test)
+
+    def mark(self, test, status):
+        if not self.records or self.records[-1][0] != test.id():
+            self.invalid = True
+        elif self.records[-1][1] in (None, "pass", "skip"):
+            self.records[-1][1] = status
+
+    def addError(self, test, err):
+        self.mark(test, "error")
+        super().addError(test, err)
+
+    def addFailure(self, test, err):
+        self.mark(test, "fail")
+        super().addFailure(test, err)
+
+    def addSubTest(self, test, subtest, err):
+        if err:
+            self.mark(test, "fail" if issubclass(err[0], test.failureException) else "error")
+        super().addSubTest(test, subtest, err)
+
+    def addSkip(self, test, reason):
+        self.mark(getattr(test, "test_case", test), "skip")
+        super().addSkip(test, reason)
+
+    def addExpectedFailure(self, test, err):
+        self.mark(test, "skip")
+        super().addExpectedFailure(test, err)
+
+class Runner(unittest.TextTestRunner):
+    resultclass = Result
+
+result = unittest.main(module=None, testRunner=Runner, exit=False).result
+if result.invalid or result.unexpectedSuccesses or len(result.records) != result.testsRun:
     sys.exit(2)
-if not result.testsRun or result.errors or result.unexpectedSuccesses:
-    sys.exit(2)
-sys.exit(1 if result.failures else 0)
+with open(output, "w", encoding="utf-8") as f:
+    json.dump(result.records, f)
 """
 
 
-def run_tests(cmd, timeout, files, stderr=subprocess.DEVNULL):
-    for f in files:
-        clear_bytecode(f)
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+class NotJudged(Exception):
+    pass
+
+
+def read_results(path):
     try:
-        with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr, env=env, start_new_session=True) as proc:
+        with open(path, encoding="utf-8") as f:
+            records = json.load(f)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise NotJudged("missing or malformed test results") from exc
+    if not isinstance(records, list) or not records:
+        raise NotJudged("empty or invalid suite")
+    results = {}
+    for pair in records:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise NotJudged("invalid test record")
+        name, status = pair
+        if not isinstance(name, str) or not name or name in results or status not in ("pass", "fail", "error", "skip"):
+            raise NotJudged("invalid or duplicate test result")
+        results[name] = status
+    return results
+
+
+def run_tests(cmd, snapshot, path, source, timeout, deadline):
+    """Run in a disposable copy. The recorded test outcomes are the only kill evidence."""
+    if time.monotonic() >= deadline:
+        raise NotJudged("budget exhausted")
+    with tempfile.TemporaryDirectory() as d:
+        work = shutil.copytree(snapshot, os.path.join(d, "checkout"), symlinks=True)
+        if source is not None:
+            with open(os.path.join(work, path), "wb") as fh:
+                fh.write(source)
+        with tempfile.NamedTemporaryFile(dir=d, delete=False) as out:
+            result = out.name
+        env = dict(os.environ, MUTATION_RESULTS=result, PYTHONDONTWRITEBYTECODE="1")
+        remaining = min(timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise NotJudged("budget exhausted")
+        with subprocess.Popen(cmd, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env=env, start_new_session=True) as proc:
             try:
-                return proc.wait(timeout=timeout)
+                rc = proc.wait(timeout=remaining)
             except BaseException as exc:
-                # The context manager waits on exit. Stop the group before it waits,
-                # including on SIGTERM, so the caller can restore the source.
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 if isinstance(exc, subprocess.TimeoutExpired):
-                    return "timeout"
+                    raise NotJudged("budget exhausted" if remaining < timeout else "timeout") from exc
                 raise
-    except OSError as exc:
-        return type(exc).__name__
+        if rc < 0:
+            raise NotJudged("signal %d" % -rc)
+        try:
+            return read_results(result)
+        except NotJudged as exc:
+            raise NotJudged("%s (exit %d)" % (exc, rc)) from exc
 
 
-def error_label(rc):
-    if isinstance(rc, str):
-        return rc
-    return "signal %d" % -rc if rc < 0 else "exit %d" % rc
+def killed_by(baseline, observed):
+    # A fail-fast run may stop at the first changed outcome. A survivor must
+    # reproduce the entire baseline, including skips.
+    if observed.keys() - baseline.keys():
+        raise NotJudged("unknown test id")
+    for test, status in observed.items():
+        if baseline[test] == "pass" and status in ("fail", "error"):
+            return test
+    if observed != baseline:
+        raise NotJudged("incomplete or changed test set")
+    return None
 
 
 def _terminated(signum, frame):
-    raise SystemExit(128 + signum)  # so the finally below restores the file when CI cancels or times out the run
+    raise SystemExit(128 + signum)
 
 
 def main(argv):
@@ -289,7 +344,7 @@ def main(argv):
     started = time.monotonic()
     ap = argparse.ArgumentParser(prog="mutate.py")
     ap.add_argument("--base", required=True)
-    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--seed", help="default: head SHA and base SHA")
     ap.add_argument("--per-file", type=int, default=10)
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--summary", help="also append the output to this file (CI's $GITHUB_STEP_SUMMARY)")
@@ -305,9 +360,20 @@ def main(argv):
         return 2
     try:
         files = changed_lines(a.base)
+        seed = a.seed or ":".join(git("rev-parse", "HEAD", a.base).decode().splitlines())
     except subprocess.CalledProcessError as e:
         print("mutate: git diff failed: %s" % (e.stderr or b"").strip()[:200], file=sys.stderr)
         return 2
+    with tempfile.TemporaryDirectory() as folder:
+        if os.path.commonpath([os.getcwd(), os.path.realpath(folder)]) == os.getcwd():
+            print("mutate: temporary storage must be outside the checkout", file=sys.stderr)
+            return 2
+        snapshot = shutil.copytree(".", os.path.join(folder, "snapshot"), symlinks=True,
+                                   ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        return sample(a, files, cmd, seed, started, snapshot)
+
+
+def sample(a, files, cmd, seed, started, snapshot):
     rows = []
     if a.guard_only:
         for path in sorted(p for p in files if not is_guard(p)):
@@ -322,6 +388,8 @@ def main(argv):
                 test_texts[t] = fh.read()
 
     def tests_for(path):
+        if cmd[1:3] == ["-m", "unittest"]:
+            return [sys.executable, "-IB", "-c", UNITTEST, *cmd[3:]]
         if cmd != ["auto"]:
             return cmd
         name = os.path.basename(path)
@@ -333,20 +401,15 @@ def main(argv):
             return [sys.executable, "-IB", "-c", UNITTEST, "-f", *mods]
         return [sys.executable, "-IB", "-c", UNITTEST, "discover", "-s", "tests"]
 
-    green = set()
     failures = killed = survived = not_judged = not_sampled = 0
-
-    def left():
-        return a.timeout if a.budget is None else min(a.timeout, a.budget - (time.monotonic() - started))
-
-    valid = [p for p in order if not isinstance(files[p], str)]
+    deadline = started + a.budget if a.budget is not None else float("inf")
     for path in order:
         guard = is_guard(path)
         if isinstance(files[path], str):
             rows.append("- %s: %s guard file, fails closed" % (repr(os.fsencode(path)), files[path]))
             failures += 1
             continue
-        with open(path, "rb") as fh:
+        with open(os.path.join(snapshot, path), "rb") as fh:
             pristine = fh.read()
         try:
             src = pristine.decode("utf-8")
@@ -361,65 +424,60 @@ def main(argv):
             continue
         all_sites, where = sites(tree), Source(src)
         cands = [i for i, (kind, node, _) in enumerate(all_sites) if span_lines(kind, node) & files[path]]
-        picks = sorted(random.Random("%s:%s" % (a.seed, path)).sample(cands, min(a.per_file, len(cands))))
+        picks = sorted(random.Random("%s:%s" % (seed, path)).sample(cands, min(a.per_file, len(cands))))
         if not picks:
             rows.append("- %s: no mutation site%s" % (path, " (guard file: fails closed)" if guard else ""))
             failures += int(guard)
             continue
         rows.append("- %s: sampled %d of %d candidate sites" % (path, len(picks), len(cands)))
         command = tests_for(path)
-        available = left()
-        if tuple(command) not in green and available > 0:
-            baseline = run_tests(command, available, valid, stderr=None)
-            if baseline != 0:
-                rows.append("- %s: baseline %s; tests fail without any mutant" % (path, error_label(baseline)))
-                print("mutate: " + rows[-1], file=sys.stderr)
-                failures += 1
-                continue
-            green.add(tuple(command))
+
+        def run(source):
+            return run_tests(command, snapshot, path, source, a.timeout, deadline)
+
+        stage = "baseline"
         try:
-            for idx in picks:
-                kind, node, i = all_sites[idx]
-                line = node.lineno
-                col = where.column(node.comparators[i] if kind == "cmp" else node)
-                at = "`%s:%d:%d` %s" % (path, line, col, kind)
-                text = mutant(src, tree, idx)
+            baseline = run(None)
+            if "pass" not in baseline.values() or any(v in ("fail", "error") for v in baseline.values()):
+                raise NotJudged("tests fail without any mutant or none passed")
+            if guard:
+                stage = "canary"
+                if run(pristine + b"\npass\n") != baseline:
+                    raise NotJudged("neutral edit changed test outcomes")
+                rows.append("- %s: canary survived" % path)
+        except (NotJudged, OSError) as exc:
+            rows.append("- %s: not judged (%s %s)" % (path, stage, exc))
+            if guard:
+                failures += 1
+                not_judged += len(picks)
+            else:
+                not_sampled += len(picks)
+            continue
+        for idx in picks:
+            kind, node, i = all_sites[idx]
+            col = where.column(node.comparators[i] if kind == "cmp" else node)
+            at = "`%s:%d:%d` %s" % (path, node.lineno, col, kind)
+            text = mutant(src, tree, idx)
+            try:
                 if text is None:
-                    rows.append("- %s: skipped (the mutant does not parse back or compile)" % at)
-                    failures += int(guard)
-                    continue
-                remaining = left()
-                if remaining > 0:
-                    write_file(path, text.encode("utf-8"))
-                    rc = run_tests(command, remaining, valid)
-                else:
-                    rc = "timeout"
-                if rc == "timeout" and remaining < a.timeout:
-                    if guard:
-                        not_judged += 1
-                        failures += 1
-                        rows.append("- %s: not judged (the budget of %ds is used up; guard file: fails closed)"
-                                    % (at, a.budget))
-                    else:
-                        not_sampled += 1
-                        rows.append("- %s: not sampled (the budget of %ds is used up)" % (at, a.budget))
-                elif rc == 1:
-                    killed += 1
-                    rows.append("- %s: killed" % at)
-                elif rc == 0:
-                    survived += 1
-                    failures += int(guard)
-                    rows.append("- %s: survived%s" % (at, " (guard file)" if guard else ""))
-                else:
-                    failures += 1
-                    rows.append("- %s: runner error (%s)" % (at, error_label(rc)))
-        finally:
-            write_file(path, pristine)
-    out = ["**Mutants** (seed %d, up to %d per changed file, base %s)" % (a.seed, a.per_file, a.base[:12]),
+                    raise NotJudged("skipped (the mutant does not parse back or compile)")
+                test = killed_by(baseline, run(text.encode("utf-8")))
+            except (NotJudged, OSError) as exc:
+                rows.append("- %s: not judged (%s)" % (at, exc))
+                not_judged += 1
+                failures += int(guard)
+                continue
+            if test:
+                killed += 1
+                rows.append("- %s: killed" % at)
+            else:
+                survived += 1
+                failures += int(guard)
+                rows.append("- %s: survived%s" % (at, " (guard file)" if guard else ""))
+    out = ["**Mutants** (seed %s, up to %d per changed file, base %s)" % (seed, a.per_file, a.base[:12]),
            "\n".join(rows) if rows else "- no mutation site on the changed lines",
-           "- %d killed, %d survived, %d guard failures" % (killed, survived, failures)]
-    if not_judged or not_sampled:
-        out.append("- budget: %d guard mutant(s) not judged, %d not sampled" % (not_judged, not_sampled))
+           "- %d killed, %d survived, %d guard failures" % (killed, survived, failures),
+           "- %d not judged, %d not sampled" % (not_judged, not_sampled)]
     text = "\n".join(out) + "\n"
     sys.stdout.write(text)
     if a.summary:

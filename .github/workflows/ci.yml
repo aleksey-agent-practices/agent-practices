@@ -67,6 +67,7 @@ jobs:
           python3 -I scripts/privacy-gate.py --commits "$range" ${head:+--web-merge-head "$head"}
 
   # Compare tests for information. Only the guard mutation sample gates this job.
+  # A PR can remove this job until an organization ruleset requires the workflow from main.
   mutants:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -92,24 +93,27 @@ jobs:
         working-directory: head
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # One-time bootstrap for the PR introducing the sampler. Only a successful
           # lookup with no entry in the base commit permits a report from the head.
           # Once on main, a broken checkout or gate must fail without a fallback.
+          readonly BOOTSTRAP_BASE=89e369eaa6b3fbd6545c1c4d3e5e2218d324faf2
           entry=$(git -C ../base ls-tree "$BASE_SHA" -- skills/verify/mutate.py)
-          if [ -z "$entry" ]; then
+          if [ -z "$entry" ] && [ "$BASE_SHA" = "$BOOTSTRAP_BASE" ]; then
             notice="bootstrap: no mutation gate on the base yet; this PR adds it; later PRs are judged by the base's copy"
             echo "::notice::$notice"
             echo "$notice" >> "$GITHUB_STEP_SUMMARY"
-            if ! timeout --kill-after=5s 600s python3 -I skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto; then
+            # Leave time to write the summary when the 600-second budget expires.
+            if ! timeout --kill-after=5s 615s python3 -I skills/verify/mutate.py --base "$BASE_SHA" --seed "$HEAD_SHA:$BASE_SHA" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto; then
               echo "Bootstrap report only. The head sampler returned a nonzero status." >> "$GITHUB_STEP_SUMMARY"
             fi
             exit 0
           fi
+          test -n "$entry"
           test -f ../base/skills/verify/mutate.py
           test ! -L ../base/skills/verify/mutate.py
-          python3 -I ../base/skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto
+          python3 -I ../base/skills/verify/mutate.py --base "$BASE_SHA" --seed "$HEAD_SHA:$BASE_SHA" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto
       - name: Red on base (report only, not a gate)
         if: always() && !cancelled()
         working-directory: head

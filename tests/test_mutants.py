@@ -130,25 +130,36 @@ class ComparisonAndMutation(unittest.TestCase):
         self.assertIn("New.test_push_main` | red on base, passes on head", p.stdout)
         self.assertIn("Green.test_ls_again` | GREEN on base", p.stdout)
 
-    def test_mutation_results_and_budget(self):
+    def test_result_validation(self):
+        m = load(self, "mutate.py")
+        with tempfile.NamedTemporaryFile(mode="w") as f:
+            for data in ("", "broken", "[]", "{}", '[["x","pass"],["x","error"]]', '[["x","other"]]'):
+                f.seek(0)
+                f.truncate()
+                f.write(data)
+                f.flush()
+                with self.assertRaises(m.NotJudged):
+                    m.read_results(f.name)
+        baseline = {"a": "pass", "b": "skip"}
+        for observed in ({"b": "error"}, {"c": "fail"}, {"a": "pass"}, {"a": "skip", "b": "skip"}):
+            with self.assertRaises(m.NotJudged):
+                m.killed_by(baseline, observed)
+        self.assertEqual(m.killed_by(baseline, {"a": "error"}), "a")
+        self.assertIsNone(m.killed_by(baseline, baseline))
+
+    def test_no_shared_baseline(self):
         m = load(self, "mutate.py")
         with tempfile.TemporaryDirectory() as d, contextlib.chdir(d), patch.object(m.signal, "signal"):
             os.mkdir("hooks")
-            path = "hooks/check.py"
-            with open(path, "w") as f:
-                f.write("flag = True\n")
-            for result, budget, rc, message in [(1, 600, 0, "killed"), ("timeout", 600, 1, "runner error (timeout)"),
-                                                ("timeout", 10, 1, "1 guard failures"), (0, 0, 1, "not judged"),
-                                                (0, 600, 1, "survived (guard file)")]:
-                out = io.StringIO()
-                with patch.object(m, "changed_lines", return_value={path: {1}}), \
-                        patch.object(m, "run_tests", side_effect=[0, result]) as run, contextlib.redirect_stdout(out):
-                    self.assertEqual(m.main(["--base", "base", "--guard-only", "--budget", str(budget),
-                                             "--", "check", "arg"]), rc)
-                    self.assertIn(message, out.getvalue())
-                    if budget:
-                        self.assertEqual(run.call_args.args[0], ["check", "arg"])
-                    self.assertEqual(run.call_count, 2 if budget else 0)
+            paths = {"hooks/check.py": {1}, "hooks/check2.py": {1}}
+            for path in paths:
+                with open(path, "w") as f:
+                    f.write("flag = True\n")
+            with patch.object(m, "changed_lines", return_value=paths), \
+                    patch.object(m, "run_tests", return_value={"t": "pass"}) as run, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(m.main(["--base", "base", "--seed", "a:b", "--", "auto"]), 1)
+                self.assertEqual([call.args[2] for call in run.call_args_list if call.args[3] is None], list(paths))
+                self.assertEqual(run.call_count, 6)
 
 
 class RedOnBase(unittest.TestCase):
@@ -175,6 +186,16 @@ class RedOnBase(unittest.TestCase):
         p = self.check(RED_TEST, "--summary", ".")
         self.assertEqual(p.returncode, 0)
         self.assertIn("summary", p.stderr)
+
+    def test_failure_with_teardown_error_is_inconclusive(self):
+        test = RED_TEST + "    def tearDown(self):\n        if push_guard.allowed('git push main'): raise ValueError()\n"
+        self.assertIn("CANNOT JUDGE: error on base", self.check(test).stdout)
+
+    def test_base_error_is_reported(self):
+        p = self.check(RED_TEST.replace("self.assertFalse(push_guard.allowed('git push origin main'))",
+                                       "if push_guard.allowed('git push origin main'): raise ValueError()"))
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("CANNOT JUDGE: error on base", p.stdout)
 
     def test_an_unchanged_test_is_not_rerun(self):
         p = self.check(RED_TEST)
@@ -254,13 +275,19 @@ class RedOnBase(unittest.TestCase):
             r.close()
 
 
+RESULT = """import json, os
+with open(os.environ["MUTATION_RESULTS"], "w") as f:
+    json.dump([["fixture", "pass"]], f)
+"""
+
+
 class GuardOutcomes(unittest.TestCase):
     def repo(self, path, text):
         r = Repo(base={path: "a = False\n"}, head={path: text})
         self.addCleanup(r.close)
         return r
 
-    def reject(self, r, label, cmd=("true",), *flags):
+    def reject(self, r, label, cmd=(sys.executable, "-c", RESULT), *flags):
         p = r.run("mutate.py", "--base", r.base, "--guard-only", *flags, "--", *cmd)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn(label, p.stdout)
@@ -269,6 +296,20 @@ class GuardOutcomes(unittest.TestCase):
 
     def test_test_named(self):
         self.reject(self.repo("hooks/test_hook.py", "a = True\n"), "test-named")
+
+    def test_guard_under_tests(self):
+        self.reject(self.repo("tests/guard.py", "a = True\n"), "test-named")
+
+    def test_renamed_out_of_guard(self):
+        r = Repo(base={"hooks/a.py": "a = True\n"}, head={}, renames=[("hooks/a.py", "src/a.py")])
+        self.addCleanup(r.close)
+        self.assertIn("hooks/a.py", self.reject(r, "missing"))
+
+    def test_bad_revision(self):
+        r = self.repo("hooks/a.py", "a = True\n")
+        p = r.run("mutate.py", "--base", "unknown-ref", "--", "auto")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("git diff failed", p.stderr)
 
     def test_non_python(self):
         self.reject(self.repo("hooks/pre-commit", "exit 0\n"), "non-Python")
@@ -313,7 +354,8 @@ class GuardOutcomes(unittest.TestCase):
 
     def runner(self, action, label):
         r = self.repo("hooks/check.py", "a = True\n")
-        cmd = (sys.executable, "-c", "import os, sys, time\nif open('hooks/check.py').read() != 'a = True\\n':\n    " + action)
+        cmd = (sys.executable, "-c", "import os, sys, time\nif 'False' in open('hooks/check.py').read():\n    "
+               + action + "\n" + RESULT)
         self.reject(r, label, cmd, "--timeout", "2")
         self.assertEqual(r.read("hooks/check.py"), "a = True\n")
 
@@ -326,16 +368,21 @@ class GuardOutcomes(unittest.TestCase):
     def test_exit_two(self):
         self.runner("sys.exit(2)", "exit 2")
 
-    def test_runner_error(self):
-        r = self.repo("hooks/policy.py", "a = True\n")
-        r.write("tests/test_policy.py", "import unittest\nfrom hooks import policy\n"
-                "class Check(unittest.TestCase):\n    def test_flag(self):\n"
-                "        if not policy.a: raise RuntimeError('runner error')\n")
-        self.reject(r, "runner error", ("auto",))
+    def test_unusable_suites(self):
+        for text in ("", "raise ImportError()", "import unittest\nclass Case(unittest.TestCase):\n"
+                     "    @unittest.expectedFailure\n    def test_x(self): pass\n"):
+            r = self.repo("hooks/policy.py", "a = True\n")
+            r.write("tests/test_policy.py", text)
+            self.reject(r, "not judged", ("auto",))
+
+    def test_import_error_before_test(self):
+        r = self.repo("hooks/policy.py", "if False: raise ImportError()\n")
+        r.write("tests/test_policy.py", "from hooks import policy\n" + NOOP_TEST)
+        self.reject(r, "not judged", ("auto",))
 
     def test_baseline_budget(self):
         r = self.repo("hooks/check.py", "a = True\n")
-        self.reject(r, "baseline timeout", (sys.executable, "-c", "import time; time.sleep(3)"), "--budget", "1")
+        self.reject(r, "baseline budget exhausted", (sys.executable, "-c", "import time; time.sleep(3)"), "--budget", "1")
 
     def test_base_runner_and_patterns(self):
         with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
@@ -357,7 +404,7 @@ class GuardOutcomes(unittest.TestCase):
             r.write("tests/test_x.py", NOOP_TEST)
             head = os.path.join(d, "head")
             shutil.copytree(r.d, head)
-            env = dict(ENV, BASE_SHA=r.base, PR_NUMBER="14", GITHUB_STEP_SUMMARY=os.path.join(d, "summary"))
+            env = dict(ENV, BASE_SHA=r.base, HEAD_SHA=r.git("rev-parse", "HEAD").strip(), GITHUB_STEP_SUMMARY=os.path.join(d, "summary"))
             p = subprocess.run(["bash", "-ec", run], cwd=head, env=env, text=True, capture_output=True)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("hooks/policy.py", p.stdout)
@@ -422,8 +469,8 @@ class Mutate(unittest.TestCase):
             got = rows(p.stdout)
             self.assertTrue(got)
             self.assertEqual(set(got.values()), {"survived"})
-            self.assertIn("guard failures", p.stdout.splitlines()[-1])
-            self.assertTrue(p.stdout.splitlines()[-1].endswith(", 0 guard failures"))
+            self.assertIn("0 guard failures", p.stdout)
+            self.assertIn("0 not judged, 0 not sampled", p.stdout)
         finally:
             r.close()
 
@@ -512,16 +559,13 @@ class Mutate(unittest.TestCase):
         finally:
             r.close()
 
-    def test_a_timeout_is_a_runner_error(self):
+    def test_non_unittest_exit_one_is_not_a_kill(self):
         r = Repo("")
-        try:
-            r.write("slow.py", "import sys, time\nif open('hooks/push_guard.py').read() != %r:\n    time.sleep(30)\n"
-                    % GUARD_HEAD)
-            p = r.run("mutate.py", "--base", r.base, "--per-file", "2", "--timeout", "2", "--", sys.executable, "slow.py")
-            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            self.assertEqual(list(rows(p.stdout).values()), ["runner error (timeout)"] * 2, p.stdout)
-        finally:
-            r.close()
+        self.addCleanup(r.close)
+        p = r.run("mutate.py", "--base", r.base, "--", sys.executable, "-c", "raise SystemExit(1)")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("not judged", p.stdout)
+        self.assertIn("0 killed", p.stdout)
 
     def test_no_stale_bytecode_reaches_a_mutant_run(self):
         r = Repo("")
@@ -535,7 +579,7 @@ class Mutate(unittest.TestCase):
                     sys.exit(3)
                 sys.path.insert(0, "hooks")
                 import push_guard
-                '''))
+                ''') + RESULT)
             p = r.run("mutate.py", "--base", r.base, "--per-file", "20", "--", sys.executable, "probe.py")
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)  # every mutant survives the probe, none is stale
             self.assertTrue(rows(p.stdout))
@@ -546,16 +590,17 @@ class Mutate(unittest.TestCase):
     def test_a_killed_run_restores_the_file(self):
         r = Repo(RED_TEST)
         try:
-            r.write("slow.sh", "[ -f started ] && sleep 30; touch started\n")
-            p = subprocess.Popen([sys.executable, "-I", os.path.join(VERIFY, "mutate.py"), "--base", r.base, "--",
-                                  "sh", "slow.sh"], cwd=r.d, env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            seen = False
+            marker = os.path.join(r.d, "started")
+            r.write("slow.py", "import time\nif open('hooks/push_guard.py').read().strip() not in (%r, %r):\n"
+                    "    open(%r, 'w').close()\n    time.sleep(30)\n" % (GUARD_HEAD.strip(), GUARD_HEAD.strip() + "\n\npass", marker) + RESULT)
+            p = subprocess.Popen([sys.executable, "-I", os.path.join(VERIFY, "mutate.py"), "--base", r.base,
+                                  "--", sys.executable, "slow.py"], cwd=r.d, env=ENV, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
             deadline = time.time() + 20
-            while time.time() < deadline:  # wait until a mutant is in the file
-                if r.read("hooks/push_guard.py") not in (GUARD_HEAD, ""):
-                    seen = True
-                    break
+            while time.time() < deadline and not os.path.exists(marker):
+                self.assertEqual(r.read("hooks/push_guard.py"), GUARD_HEAD)
                 time.sleep(0.1)
+            seen = os.path.exists(marker)
             p.terminate()
             self.assertEqual(p.wait(timeout=20), 128 + 15)
             self.assertTrue(seen, "no mutant was ever written, so the restore was not tested")
@@ -582,7 +627,7 @@ class Mutate(unittest.TestCase):
         try:
             p = r.run("mutate.py", "--base", r.base, "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            self.assertIn("fail without any mutant", p.stderr)
+            self.assertIn("fail without any mutant", p.stdout)
         finally:
             r.close()
 
@@ -615,10 +660,8 @@ class Mutate(unittest.TestCase):
         try:
             p = r.run("mutate.py", "--base", r.base, "--per-file", "3", "--budget", "0", "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            got = rows(p.stdout)
-            self.assertEqual(len(got), 3, p.stdout)
-            self.assertEqual(set(got.values()), {"not judged (the budget of 0s is used up; guard file: fails closed)"})
-            self.assertIn("- budget: 3 guard mutant(s) not judged, 0 not sampled", p.stdout)
+            self.assertIn("baseline budget exhausted", p.stdout)
+            self.assertIn("3 not judged, 0 not sampled", p.stdout)
         finally:
             r.close()
 
@@ -628,10 +671,7 @@ class Mutate(unittest.TestCase):
         try:
             p = r.run("mutate.py", "--base", r.base, "--per-file", "3", "--budget", "0", "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            got = rows(p.stdout)
-            self.assertEqual(len(got), 3, p.stdout)
-            self.assertEqual(set(got.values()), {"not sampled (the budget of 0s is used up)"})
-            self.assertIn("- budget: 0 guard mutant(s) not judged, 3 not sampled", p.stdout)
+            self.assertIn("0 not judged, 3 not sampled", p.stdout)
         finally:
             r.close()
 
@@ -679,37 +719,17 @@ class Mutate(unittest.TestCase):
         try:
             p = r.run("mutate.py", "--base", r.base, "--", *self.UNITTEST)
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            self.assertEqual(list(rows(p.stdout).values()), ["skipped (the mutant does not parse back or compile)"])
+            self.assertEqual(list(rows(p.stdout).values()), ["not judged (skipped (the mutant does not parse back or compile))"])
         finally:
             r.close()
 
     def test_a_budget_cut_mid_run_is_never_a_kill(self):
-        r = Repo("")
-        try:
-            r.write("slow.py", "import time\nif open('hooks/push_guard.py').read() != %r:\n    time.sleep(30)\n"
-                    % GUARD_HEAD)
-            p = r.run("mutate.py", "--base", r.base, "--per-file", "1", "--budget", "3", "--", sys.executable, "slow.py")
-            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            self.assertEqual(list(rows(p.stdout).values()),
-                             ["not judged (the budget of 3s is used up; guard file: fails closed)"], p.stdout)
-        finally:
-            r.close()
-
-    def test_guard_files_get_the_budget_before_other_files(self):
-        util = "def size(x):\n    if x > 10:\n        return 2\n    return 0\n"
-        r = Repo(base={"a/util.py": "X = 1\n", "z_guard.py": GUARD_BASE, "tests/test_x.py": NOOP_TEST},
-                 head={"a/util.py": util, "z_guard.py": GUARD_HEAD})
-        try:
-            r.write("slow.py", "import sys, time\nif open('z_guard.py').read() != %r or open('a/util.py').read() != %r:\n"
-                    "    time.sleep(3)\n    sys.exit(1)\n" % (GUARD_HEAD, util))
-            p = r.run("mutate.py", "--base", r.base, "--per-file", "1", "--budget", "6", "--", sys.executable, "slow.py")
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            got = rows(p.stdout)
-            self.assertEqual([v for k, v in got.items() if k.startswith("z_guard.py")], ["killed"], p.stdout)
-            self.assertEqual([v for k, v in got.items() if k.startswith("a/util.py")],
-                             ["not sampled (the budget of 6s is used up)"], p.stdout)
-        finally:
-            r.close()
+        r = Repo(base={"hooks/a.py": "a = False\n"}, head={"hooks/a.py": "a = True\n"})
+        self.addCleanup(r.close)
+        r.write("slow.py", "import time\nif 'False' in open('hooks/a.py').read(): time.sleep(30)\n" + RESULT)
+        p = r.run("mutate.py", "--base", r.base, "--budget", "3", "--", sys.executable, "slow.py")
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(list(rows(p.stdout).values()), ["not judged (budget exhausted)"], p.stdout)
 
 
 class MutationBootstrap(unittest.TestCase):
@@ -719,7 +739,7 @@ class MutationBootstrap(unittest.TestCase):
     HEAD = "print('head ran')\nraise SystemExit(1)\n"
     BASE = "print('base ran')\nraise SystemExit(7)\n"
 
-    def step(self, base, head, *, remove_checkout=False, bad_ref=False):
+    def step(self, base, head, *, remove_checkout=False, bad_ref=False, pinned=False):
         with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
             step = f.read().split("name: Mutation sample on changed lines")[1].split("run: |\n")[1]
         script = textwrap.dedent(step.split("      - name: Red on base")[0])
@@ -731,12 +751,16 @@ class MutationBootstrap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             checkout = os.path.join(d, "base")
             r.git("worktree", "add", "--detach", checkout, r.base)
+            if pinned:
+                pin = "89e369eaa6b3fbd6545c1c4d3e5e2218d324faf2"
+                self.assertEqual(script.count(pin), 1)
+                script = script.replace(pin, r.base)  # substitute the fixture commit only in this test
             if remove_checkout:
                 os.unlink(os.path.join(checkout, self.TOOL))
             work = os.path.join(d, "head")
             shutil.copytree(r.d, work)
             summary = os.path.join(d, "summary")
-            env = dict(ENV, BASE_SHA="unknown-ref" if bad_ref else r.base, PR_NUMBER="14",
+            env = dict(ENV, BASE_SHA="unknown-ref" if bad_ref else r.base, HEAD_SHA=r.git("rev-parse", "HEAD").strip(),
                        GITHUB_STEP_SUMMARY=summary)
             p = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=work, env=env,
                                text=True, capture_output=True, timeout=30)
@@ -746,7 +770,7 @@ class MutationBootstrap(unittest.TestCase):
             return p
 
     def test_absent_base_reports_head_failure(self):
-        p = self.step(None, self.HEAD)
+        p = self.step(None, self.HEAD, pinned=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("::notice::" + self.NOTICE, p.stdout)
         self.assertIn("head ran", p.stdout)
@@ -783,6 +807,53 @@ class MutationBootstrap(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn("head ran", p.stdout)
         self.assertNotIn(self.NOTICE, p.stdout)
+
+
+class Verdict(unittest.TestCase):
+    def sample(self, source, check):
+        test = ("import unittest, os\nfrom pathlib import Path\nclass Check(unittest.TestCase):\n"
+                "    def test_flag(self):\n" + textwrap.indent(check, "        ") + "\n")
+        r = Repo(base={"hooks/policy.py": "# before\n", "tests/test_policy.py": test},
+                 head={"hooks/policy.py": source})
+        self.addCleanup(r.close)
+        return r.run("mutate.py", "--base", r.base, "--guard-only", "--", "auto")
+
+    def test_mutant_exception_kills(self):
+        p = self.sample("enabled = True\n", "from hooks import policy\nif not policy.enabled: raise ValueError()")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("1 killed, 0 survived", p.stdout)
+
+    def test_exit_one_is_not_a_kill(self):
+        p = self.sample("import os\nif False: os._exit(1)\n", "from hooks import policy")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("not judged", p.stdout)
+        self.assertIn("0 killed", p.stdout)
+
+    def test_neutral_change_detects_source_pin(self):
+        p = self.sample("enabled = True\n", "self.assertEqual(Path('hooks/policy.py').read_text(), 'enabled = True\\n')")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("canary", p.stdout)
+        self.assertIn("not judged", p.stdout)
+        self.assertIn("0 killed", p.stdout)
+
+    def test_state_does_not_cross_runs(self):
+        p = self.sample("a = True\nb = True\n", "Path('marker').touch(exist_ok=False)")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("0 killed, 2 survived", p.stdout)
+
+    def test_other_base_cannot_bootstrap(self):
+        fixture = MutationBootstrap()
+        self.addCleanup(fixture.doCleanups)
+        p = fixture.step(None, fixture.HEAD)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("head ran", p.stdout)
+
+    def test_sha_seed(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
+            job = f.read().split("  mutants:\n")[1].split("\n  tests:")[0]
+        self.assertNotIn("pull_request.number", job)
+        self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", job)
+        self.assertEqual(job.count('--seed "$HEAD_SHA:$BASE_SHA"'), 2)
 
 
 class Workflow(unittest.TestCase):
