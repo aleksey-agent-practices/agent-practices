@@ -30,7 +30,7 @@ untracked .privacy-denylist file at the repository root (or --denylist FILE). Li
 comments. An entry is literal text; an alphanumeric end of an entry must sit at a word boundary, so "abc"
 does not match "abcd", while "id_" matches "id_123". A '*' at either end drops that boundary: "abc*" matches
 "AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so any spelling of it counts: the entry
-and each line are both folded (NFKC, full casefold) and stripped of separators (any Unicode whitespace, format
+and each line are both folded (NFKD, full casefold, one code point at a time) and stripped of separators (any Unicode whitespace, format
 characters such as zero-width spaces and soft hyphens, "_", "." and "-"), and the entry is found in the line.
 "Foo Bar", "FooBar", "foo-bar" and "foobar" each match "FooBar", "Foo Bar", "FOO-BAR", "foo_bar" and "f.oo bar";
 "Straße" matches "STRASSE", and composed and decomposed accents are equal (separators at the ends of an entry
@@ -122,10 +122,21 @@ MIN_ENTRY = 3  # characters in an entry's skeleton plus its literal end separato
 ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
 
+def fold_char(c):
+    """One code point, folded: NFKD, full casefold, NFKD. Decomposed on both sides, so a composed and a decomposed
+    accent compare equal and a combining mark after a name stays its own character."""
+    return unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", c).casefold())
+
+
 def fold(text):
-    """NFKC, full casefold, NFKC again: composed and decomposed accents, width forms, "ß"/"SS" and case all
-    compare equal."""
-    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    """(folded text, origin): the text folded one code point at a time, and for each folded character the index
+    of the original character it came from."""
+    out, origin = [], []
+    for i, c in enumerate(text):
+        f = fold_char(c)
+        out.append(f)
+        origin.extend([i] * len(f))
+    return "".join(out), origin
 
 
 def is_sep(c):
@@ -142,11 +153,15 @@ def skeleton(folded):
 
 class Entry:
     """One deny-list entry, reduced to its skeleton. Separators at either end stay literal ("id_" still needs
-    its "_"); '*' at an end drops that end's word boundary."""
+    its "_"); '*' at an end drops that end's word boundary. The boundary applies where main's did: at an end
+    whose original character is a letter or digit."""
 
     def __init__(self, raw):
         self.open_left, self.open_right = raw.startswith("*"), raw.endswith("*")
-        core = fold(raw.strip("*"))
+        plain = raw.strip("*")
+        self.edge_left = bool(plain) and plain[0].isalnum()
+        self.edge_right = bool(plain) and plain[-1].isalnum()
+        core = fold(plain)[0]
         n = len(core)
         lead = next((i for i, c in enumerate(core) if not is_sep(c)), n)
         tail = next((n - i for i, c in enumerate(reversed(core)) if not is_sep(c)), lead)
@@ -159,42 +174,61 @@ class Entry:
 
 
 class DenyMatcher:
-    """Finds a deny-list entry in any spelling: the line is folded and reduced to its skeleton the same way as
-    each entry, the entry's skeleton is found by plain substring search (linear, no per-character regex), and
-    the word boundaries are checked on the folded line. loose=True drops the boundaries (binary data)."""
+    """Finds a deny-list entry in any spelling. The line is folded one code point at a time (keeping where each
+    folded character came from) and reduced to its skeleton the same way as each entry; the entry's skeleton is
+    found by plain substring search (linear, no per-character regex). Word boundaries are main's rule exactly:
+    the ORIGINAL character next to the match must not be an ASCII letter or digit. So anything main's matcher
+    flags, this one flags too. loose=True drops the boundaries (binary data)."""
 
     def __init__(self, entries, loose=False):
         self.entries = [e for e in (Entry(x) for x in entries) if e.skel]
         self.loose = loose
 
     def search(self, text):
-        folded = fold(text)
+        folded, origin = fold(text)
         skel, index = skeleton(folded)
-        return any(self._found(e, folded, skel, index) for e in self.entries)
+        return any(self._found(e, text, folded, origin, skel, index) for e in self.entries)
 
-    def _found(self, e, folded, skel, index):
+    def _found(self, e, text, folded, origin, skel, index):
         at = skel.find(e.skel)
         while at != -1:
             start, end = index[at], index[at + len(e.skel) - 1] + 1
-            if self._fits(e, folded, start, end):
+            if self._fits(e, text, folded, origin, start, end):
                 return True
-            at = skel.find(e.skel, at + 1)
+            at = skel.find(e.skel, at + 1)  # a candidate that fails its boundary never hides a later one
         return False
 
-    def _fits(self, e, folded, start, end):
-        if e.lead and folded[max(0, start - len(e.lead)):start] != e.lead:
+    def _fits(self, e, text, folded, origin, start, end):
+        left, right = start - len(e.lead), end + len(e.tail)
+        if e.lead and (left < 0 or folded[left:start] != e.lead):
             return False
-        if e.tail and folded[end:end + len(e.tail)] != e.tail:
+        if e.tail and folded[end:right] != e.tail:
             return False
         if self.loose:
             return True
-        left, right = start - len(e.lead), end + len(e.tail)
-        if not e.open_left and not e.lead and e.skel[0].isalnum() and left > 0 and folded[left - 1] in ASCII_ALNUM:
+        if not e.open_left and e.edge_left and not self._clear_before(text, origin, left):
             return False
-        if not e.open_right and not e.tail and e.skel[-1].isalnum() and right < len(folded) \
-                and folded[right] in ASCII_ALNUM:
+        if not e.open_right and e.edge_right and not self._clear_after(text, folded, origin, right):
             return False
         return True
+
+    @staticmethod
+    def _clear_before(text, origin, left):
+        """The original character before the match is not an ASCII letter or digit. A match that starts inside
+        one character's expansion has that character itself as its neighbour."""
+        if left == 0:
+            return True
+        o = origin[left]
+        neighbour = text[o] if origin[left - 1] == o else (text[o - 1] if o > 0 else "")
+        return neighbour not in ASCII_ALNUM
+
+    @staticmethod
+    def _clear_after(text, folded, origin, right):
+        if right >= len(folded):
+            return True
+        last = origin[right - 1]
+        neighbour = text[last] if origin[right] == last else (text[last + 1] if last + 1 < len(text) else "")
+        return neighbour not in ASCII_ALNUM
 
 
 def check_entries(entries):

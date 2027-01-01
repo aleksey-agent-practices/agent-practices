@@ -204,6 +204,84 @@ class PlantedCases(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertLess(took, 5.0)
 
+    def load_gate(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("privacy_gate_under_test", GATE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def main_rule(entry):
+        # The matcher main had before this PR, as the floor: the new one must flag everything it flagged.
+        open_left, open_right = entry.startswith("*"), entry.endswith("*")
+        core = entry.strip("*")
+        left = r"(?<![A-Za-z0-9])" if core[0].isalnum() and not open_left else ""
+        right = r"(?![A-Za-z0-9])" if core[-1].isalnum() and not open_right else ""
+        return re.compile(left + re.escape(core) + right, re.IGNORECASE)
+
+    def test_every_bmp_neighbour_flags_at_least_what_main_flagged(self):
+        # Round 3 of the spacing PR: boundaries were checked on the folded line, so a neighbour that folds to an
+        # ASCII letter (a superscript digit, "\u2122", "\u00df", a ligature, a full-width letter) hid a name main
+        # flagged. Every BMP code point is tried before and after each entry.
+        g = self.load_gate()
+        entries = ["morg" + "dahl", "Zorbix" + " Quell", "zz" + "_", "*" + "vexor", "Agent" + "7", "Caf\u00e9" + "x"]
+        for entry in entries:
+            new, old = g.DenyMatcher([entry]), self.main_rule(entry)
+            word = entry.strip("*")
+            missed = []
+            for cp in range(0x10000):
+                if 0xD800 <= cp <= 0xDFFF:
+                    continue
+                c = chr(cp)
+                for text in (c + word, word + c, "a " + c + word + " b"):
+                    if old.search(text) and not new.search(text):
+                        missed.append(hex(cp))
+            with self.subTest(entry=entry):
+                self.assertEqual(missed[:10], [])
+
+    def test_round_three_neighbours(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["morg" + "dahl"])
+        for text in ("Morg" + "dahl\u00b9 wrote", "see morg" + "dahl\u00b2", "morg" + "dahl\u2122", "morg" + "dahl\u00df",
+                     "\ufb01morg" + "dahl", "\u2461morg" + "dahl", "\u339amorg" + "dahl", "\uff2d\uff2f\uff32\uff27morg" + "dahl",
+                     "morg" + "dahl\u0301 x", "morg" + "dahl\u2026 x"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+        for text in ("xmorg" + "dahl", "morg" + "dahly", "9morg" + "dahl"):  # an ASCII neighbour still blocks
+            with self.subTest(text=text):
+                self.assertFalse(m.search(text))
+
+    def test_a_blocked_first_candidate_does_not_hide_a_later_one(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["morg" + "dahl"])
+        self.assertTrue(m.search("xmorg" + "dahl then morg" + "dahl"))
+        self.assertTrue(m.search("morg" + "dahlx morg" + "dahlxx morg" + "dahl"))
+        self.assertFalse(m.search("xmorg" + "dahl then morg" + "dahlx"))
+
+    def test_prefix_entry_needs_its_literal_separator(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w") as f:
+                f.write("an id like zz12345 and zz 12345\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="zz" + "_").returncode, 0)
+            with open(path, "w") as f:
+                f.write("an id like zz_12345\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="zz" + "_").returncode, 1)
+
+    def test_a_finding_names_its_file_and_line_and_never_the_entry(self):
+        entry = "Zorbix" + " Quell"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "notes.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("clean\nclean\nsee zorbix\u00a0quell here\n")
+            r = gate(path, cwd=d, denylist_value=entry)
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 1, out)
+            self.assertIn("notes.md:3: denylist", out)
+            for word in ("zorbix", "quell"):
+                self.assertNotIn(word, out.lower())
+
     def test_a_too_short_denylist_entry_is_a_setup_error(self):
         # 1 Jan 2027: a deny-list secret that held only "-" matched every hyphen and gave 1,520 findings on main.
         with tempfile.TemporaryDirectory() as d:
