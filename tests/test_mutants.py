@@ -643,6 +643,11 @@ class EvidenceNeedsMutants(unittest.TestCase):
         body = self.BODY + "**Mutants**\n- `hooks/x.py:3` cmp: killed\n"
         self.assertEqual(self.run_ev(body, "--needs-mutants").returncode, 0)
 
+    def test_unlabelled_result_is_not_a_mutants_block(self):
+        p = self.run_ev(self.BODY + "A process was killed.\n", "--needs-mutants")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no-mutants", p.stdout)
+
     def test_an_empty_mutants_label_fails(self):
         self.assertEqual(self.run_ev(self.BODY + "Mutants: to do\n", "--needs-mutants").returncode, 1)
 
