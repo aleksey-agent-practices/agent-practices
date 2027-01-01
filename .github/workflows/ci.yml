@@ -62,7 +62,9 @@ jobs:
           # Exempt the author email of github.sha only if GitHub's API shows a verified GitHub web merge
           # (scripts/web-merge-head.sh prints nothing on any doubt or error, and then the gate scans it all).
           head=$(scripts/web-merge-head.sh "$GITHUB_SHA")
-          python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range" ${head:+--web-merge-head "$head"}
+          # No flag that allows a missing deny list: on main its absence fails the job (retro #1, 31 Dec). A skipped
+          # check read green here before, while private words were never checked.
+          python3 -I scripts/privacy-gate.py --commits "$range" ${head:+--web-merge-head "$head"}
 
   # Retro #2 (31 Dec): every new or changed test must fail on the base code (red on base, "pin:" exempts), and
   # a seeded mutation sample on the changed lines must leave no untriaged survivor in a guard file
@@ -105,7 +107,9 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Practice claims
-        run: python3 -I scripts/practice-claims.py
+        run: python3 -I scripts/practice-claims.py --docs
+      - name: Corrections ledger rows point at real checks
+        run: python3 -I scripts/ledger-lint.py
       - name: Shellcheck
         run: shellcheck install.sh scripts/check-fork-pr.sh
       - name: Report-card examples
