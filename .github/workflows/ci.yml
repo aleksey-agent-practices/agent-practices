@@ -79,20 +79,35 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
           fetch-depth: 0
           persist-credentials: false
-      - name: Red on base (report only, not a gate)
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: >-
-          timeout 240s python3 -I skills/verify/red-on-base.py --base "$BASE_SHA" --summary "$GITHUB_STEP_SUMMARY"
-          || { rc=$?; if [ "$rc" = 2 ]; then exit 2; fi;
-          echo "Red on base unavailable (report only, not a gate)" >> "$GITHUB_STEP_SUMMARY"; }
       - name: Mutation sample on changed lines
+        working-directory: head
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: python3 -I skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto
+        run: |
+          if [ ! -f ../base/skills/verify/mutate.py ]; then
+            echo "Mutation gate unavailable at base $BASE_SHA. No trusted sampler." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          python3 -I ../base/skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto
+      - name: Red on base (report only, not a gate)
+        if: always() && !cancelled()
+        working-directory: head
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >-
+          timeout --kill-after=5s 240s python3 -I skills/verify/red-on-base.py --base "$BASE_SHA" --summary "$GITHUB_STEP_SUMMARY"
+          || { rc=$?; if [ "$rc" = 2 ]; then exit 2; fi;
+          echo "Red on base unavailable (report only, not a gate)" >> "$GITHUB_STEP_SUMMARY"; }
 
   tests:
     runs-on: ubuntu-latest

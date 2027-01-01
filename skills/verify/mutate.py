@@ -7,22 +7,22 @@
 For every changed .py file that is not a test (paths from `git diff --name-only -z`, lines from each file's own
 hunk headers), it picks up to --per-file one-site mutants on the changed lines
 (seeded, so a rerun picks the same ones); a site counts when any line it spans changed. It writes each mutant into the file, runs the test command, and
-restores the file byte for byte. A mutant is killed when the command exits non-zero (a timeout counts as killed)
+restores the file byte for byte. A mutant is killed when the command exits 1 (a unittest failure)
 and survives when it exits 0. Operators (the kind printed per mutant): cmp (comparison swap), boolop (and <->
 or), not (`not x` -> `x`), bool (True <-> False), int (int + 1), ret (`return X` -> `return None`), if (the
 condition negated). A mutant changes only its own node's text: the rest of the file (shebang, encoding line,
 comments, line endings) stays as it is. Each mutant is parsed back and must give exactly the mutated syntax
-tree, or it is skipped and listed. The tests run with no bytecode cache for the mutated file (it is removed
+tree, or it is listed as skipped and a guard fails. The tests run with no bytecode cache for the mutated file (it is removed
 before every run, and PYTHONDONTWRITEBYTECODE=1 is set), so a run never imports an earlier mutant's .pyc.
 
 Guard paths come from the corrections ledger lint. Every guard survivor fails the run.
-Survivors elsewhere are reported only. Binary and unparsable guards fail closed.
+Survivors elsewhere are reported only. Every unsupported guard path, absent site or runner error fails closed.
 --guard-only mutates guard files only (the CI gate; the full sample is for the Evidence block). --budget SECONDS
 bounds the whole run: guard files go first, and once the budget is used up every guard mutant not yet run is
 listed as "not judged" and fails the run (never a pass for a guard mutant that did not run); a mutant of another
 file is listed as "not sampled" and does not change the exit code. A run cut short by the budget is not a kill.
 The output is a Mutants block to paste under Evidence; --summary FILE also appends it there (CI's job summary).
-Exit 0: no guard failures. Exit 1: a guard failure. Exit 2: bad usage or a failed baseline.
+Exit 0: no guard failures. Exit 1: a guard failure. Exit 2: bad usage or a bad revision.
 Based on the research sampler minimut.py (31 Dec): 26% of real mutants survived on three
 fast Python suites, so a survivor is common and the gate is kept to guard files.
 """
@@ -51,35 +51,45 @@ GUARDED = runpy.run_path(os.path.join(ROOT, "scripts", "ledger-lint.py"))["GUARD
 
 
 def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
 
 
-HUNK = re.compile(r"^@@+ (?:-\d+(?:,\d+)? )+\+(\d+)(?:,(\d+))? @@")
+HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def changed_lines(base):
-    """{path: set(line numbers) or None for binary guards} for added or changed lines of non-test .py files, base...HEAD. The paths come
-    from git's -z name list (exact bytes, no quoting), the lines from each file's own diff hunk headers, never
-    from the display paths of a combined diff."""
+    """Classify both sides of renames. Values are changed lines or a reason we cannot sample."""
     out = {}
-    names = git("diff", "--name-only", "-z", "--no-color", base + "...HEAD").split("\0")
-    for path in sorted(n for n in names if n.endswith(".py")):
-        if path.startswith("tests/") or os.path.basename(path).startswith("test_") or not os.path.isfile(path):
-            continue
-        # Binary diffs have no hunk headers. Keep them for an explicit failure.
-        if is_guard(path) and git("diff", "--numstat", "-z", "--no-textconv", base + "...HEAD", "--",
-                                  ":(literal)" + path).startswith("-\t-\t"):
-            out[path] = None
+    rev = base + "...HEAD"
+    names = git("diff", "--no-renames", "--name-only", "-z", "--no-color", rev)
+    for raw in sorted(filter(None, names.split(b"\0"))):
+        path = os.fsdecode(raw)
+        guard = is_guard(path)
+        reason = None
+        if not path.isprintable():
+            reason = "unsafe name"
+        elif os.path.islink(path) or os.path.realpath(path) != os.path.abspath(path):
+            reason = "symlink"
+        elif not os.path.isfile(path):
+            reason = "missing or not a regular file"
+        elif not path.endswith(".py"):
+            reason = "non-Python"
+        elif git("diff", "--numstat", "-z", "--no-textconv", rev, "--", ":(literal)" + path).startswith(b"-\t-\t"):
+            reason = "binary"
+        elif path.startswith("tests/") or os.path.basename(path).startswith("test_"):
+            reason = "test-named"
+        if reason:
+            if guard:
+                out[path] = reason
             continue
         lines = set()
-        diff = git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", base + "...HEAD", "--",
-                   ":(literal)" + path)
-        for line in diff.splitlines():
+        diff = git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", rev, "--", ":(literal)" + path)
+        for line in diff.split(b"\n"):
             m = HUNK.match(line)
             if m:
-                start, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+                start, n = int(m[1]), int(m[2] or b"1")
                 lines.update(range(start, start + n))
-        if lines:
+        if lines or guard:
             out[path] = lines
     return out
 
@@ -216,6 +226,8 @@ def clear_bytecode(path):
 
 def write_file(path, data):
     """Replace the file's bytes in one step (a reader never sees half a file), keeping its mode."""
+    if os.path.realpath(path) != os.path.abspath(path):
+        raise OSError("refusing to replace symlink: %s" % path)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix="." + os.path.basename(path) + ".",
                                suffix=".mutate-tmp")
     with os.fdopen(fd, "wb") as fh:
@@ -225,15 +237,47 @@ def write_file(path, data):
     clear_bytecode(path)
 
 
+# unittest's CLI returns 1 for both assertion failures and errors. Keep these
+# distinct, including import errors and an empty suite, for the automatic gate.
+UNITTEST = """
+import os, sys, unittest
+sys.path.insert(0, os.getcwd())
+try:
+    result = unittest.main(module=None, exit=False).result
+except BaseException:
+    sys.exit(2)
+if not result.testsRun or result.errors or result.unexpectedSuccesses:
+    sys.exit(2)
+sys.exit(1 if result.failures else 0)
+"""
+
+
 def run_tests(cmd, timeout, files, stderr=subprocess.DEVNULL):
     for f in files:
         clear_bytecode(f)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     try:
-        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout,
-                              env=env).returncode
-    except subprocess.TimeoutExpired:
-        return "timeout"
+        with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr, env=env, start_new_session=True) as proc:
+            try:
+                return proc.wait(timeout=timeout)
+            except BaseException as exc:
+                # The context manager waits on exit. Stop the group before it waits,
+                # including on SIGTERM, so the caller can restore the source.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    return "timeout"
+                raise
+    except OSError as exc:
+        return type(exc).__name__
+
+
+def error_label(rc):
+    if isinstance(rc, str):
+        return rc
+    return "signal %d" % -rc if rc < 0 else "exit %d" % rc
 
 
 def _terminated(signum, frame):
@@ -254,13 +298,15 @@ def main(argv):
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+    if a.timeout <= 0 or a.per_file <= 0:
+        ap.error("timeout and per-file must be positive")
     if not cmd:
         print("mutate: give the test command after --", file=sys.stderr)
         return 2
     try:
         files = changed_lines(a.base)
     except subprocess.CalledProcessError as e:
-        print("mutate: git diff failed: %s" % (e.stderr or "").strip()[:200], file=sys.stderr)
+        print("mutate: git diff failed: %s" % (e.stderr or b"").strip()[:200], file=sys.stderr)
         return 2
     rows = []
     if a.guard_only:
@@ -271,7 +317,7 @@ def main(argv):
     test_files = sorted(os.listdir("tests")) if os.path.isdir("tests") else []
     test_texts = {}
     for t in test_files:
-        if t.startswith("test_") and t.endswith(".py"):
+        if t.startswith("test_") and t.endswith(".py") and not os.path.islink(os.path.join("tests", t)):
             with open(os.path.join("tests", t), encoding="utf-8", errors="replace") as fh:
                 test_texts[t] = fh.read()
 
@@ -284,27 +330,20 @@ def main(argv):
         if stem + ".py" in test_texts and "tests." + stem not in mods:
             mods.append("tests." + stem)
         if mods:  # the test modules that name this file, so a mutant runs seconds of tests, not the suite
-            return [sys.executable, "-B", "-m", "unittest", "-f", *mods]
-        return [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"]
+            return [sys.executable, "-IB", "-c", UNITTEST, "-f", *mods]
+        return [sys.executable, "-IB", "-c", UNITTEST, "discover", "-s", "tests"]
 
-    green = set()  # each distinct test command runs once unmutated
-    for path in sorted(files):
-        if tuple(tests_for(path)) in green:
-            continue
-        green.add(tuple(tests_for(path)))
-        if run_tests(tests_for(path), a.timeout, files, stderr=None) != 0:
-            print("mutate: the tests for %s fail without any mutant, so no mutant can be judged" % path,
-                  file=sys.stderr)
-            return 2
-    failures = 0
-    killed = survived = not_judged = not_sampled = 0
+    green = set()
+    failures = killed = survived = not_judged = not_sampled = 0
 
     def left():
-        return None if a.budget is None else a.budget - (time.monotonic() - started)
+        return a.timeout if a.budget is None else min(a.timeout, a.budget - (time.monotonic() - started))
 
+    valid = [p for p in order if not isinstance(files[p], str)]
     for path in order:
-        if files[path] is None:
-            rows.append("- %s: binary guard file, fails closed" % path)
+        guard = is_guard(path)
+        if isinstance(files[path], str):
+            rows.append("- %s: %s guard file, fails closed" % (repr(os.fsencode(path)), files[path]))
             failures += 1
             continue
         with open(path, "rb") as fh:
@@ -312,8 +351,9 @@ def main(argv):
         try:
             src = pristine.decode("utf-8")
             tree = ast.parse(src)
-        except (SyntaxError, ValueError, UnicodeDecodeError):
-            if is_guard(path):
+            compile(tree, path, "exec")
+        except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError):
+            if guard:
                 rows.append("- %s: not parsable, so no mutant (guard file: fails closed)" % path)
                 failures += 1
             else:
@@ -322,32 +362,40 @@ def main(argv):
         all_sites, where = sites(tree), Source(src)
         cands = [i for i, (kind, node, _) in enumerate(all_sites) if span_lines(kind, node) & files[path]]
         picks = sorted(random.Random("%s:%s" % (a.seed, path)).sample(cands, min(a.per_file, len(cands))))
+        if not picks:
+            rows.append("- %s: no mutation site%s" % (path, " (guard file: fails closed)" if guard else ""))
+            failures += int(guard)
+            continue
+        rows.append("- %s: sampled %d of %d candidate sites" % (path, len(picks), len(cands)))
+        command = tests_for(path)
+        available = left()
+        if tuple(command) not in green and available > 0:
+            baseline = run_tests(command, available, valid, stderr=None)
+            if baseline != 0:
+                rows.append("- %s: baseline %s; tests fail without any mutant" % (path, error_label(baseline)))
+                print("mutate: " + rows[-1], file=sys.stderr)
+                failures += 1
+                continue
+            green.add(tuple(command))
         try:
             for idx in picks:
                 kind, node, i = all_sites[idx]
                 line = node.lineno
                 col = where.column(node.comparators[i] if kind == "cmp" else node)
                 at = "`%s:%d:%d` %s" % (path, line, col, kind)
-                remaining = left()
-                if remaining is not None and remaining <= 0:
-                    if is_guard(path):
-                        not_judged += 1
-                        failures += 1
-                        rows.append("- %s: not judged (the budget of %ds is used up; guard file: fails closed)"
-                                    % (at, a.budget))
-                    else:
-                        not_sampled += 1
-                        rows.append("- %s: not sampled (the budget of %ds is used up)" % (at, a.budget))
-                    continue
                 text = mutant(src, tree, idx)
                 if text is None:
                     rows.append("- %s: skipped (the mutant does not parse back or compile)" % at)
+                    failures += int(guard)
                     continue
-                write_file(path, text.encode("utf-8"))
-                capped = remaining is not None and remaining < a.timeout
-                rc = run_tests(tests_for(path), max(1, int(remaining)) if capped else a.timeout, files)
-                if rc == "timeout" and capped:  # cut by the budget, not by the mutant: never a kill
-                    if is_guard(path):
+                remaining = left()
+                if remaining > 0:
+                    write_file(path, text.encode("utf-8"))
+                    rc = run_tests(command, remaining, valid)
+                else:
+                    rc = "timeout"
+                if rc == "timeout" and remaining < a.timeout:
+                    if guard:
                         not_judged += 1
                         failures += 1
                         rows.append("- %s: not judged (the budget of %ds is used up; guard file: fails closed)"
@@ -355,17 +403,16 @@ def main(argv):
                     else:
                         not_sampled += 1
                         rows.append("- %s: not sampled (the budget of %ds is used up)" % (at, a.budget))
-                    continue
-                if rc != 0:
+                elif rc == 1:
                     killed += 1
-                    rows.append("- %s: killed%s" % (at, " (timeout)" if rc == "timeout" else ""))
-                    continue
-                survived += 1
-                note = ""
-                if is_guard(path):
+                    rows.append("- %s: killed" % at)
+                elif rc == 0:
+                    survived += 1
+                    failures += int(guard)
+                    rows.append("- %s: survived%s" % (at, " (guard file)" if guard else ""))
+                else:
                     failures += 1
-                    note = " (guard file)"
-                rows.append("- %s: survived%s" % (at, note))
+                    rows.append("- %s: runner error (%s)" % (at, error_label(rc)))
         finally:
             write_file(path, pristine)
     out = ["**Mutants** (seed %d, up to %d per changed file, base %s)" % (a.seed, a.per_file, a.base[:12]),
