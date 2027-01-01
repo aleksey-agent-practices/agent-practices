@@ -29,9 +29,10 @@ The deny list is read from the PRIVACY_DENYLIST environment variable (one entry 
 untracked .privacy-denylist file at the repository root (or --denylist FILE). Lines starting with '#' are
 comments. An entry is literal text; an alphanumeric end of an entry must sit at a word boundary, so "abc"
 does not match "abcd", while "id_" matches "id_123". A '*' at either end drops that boundary: "abc*" matches
-"AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so its words may be joined or split:
-"Foo Bar" and "FooBar" each match "FooBar", "Foo Bar", "foo-bar", "foo_bar" and "foo.bar" (words split at
-spaces and at a lower-to-upper case step). An entry shorter than 3 characters, not counting '*' and spaces,
+"AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so any spelling of it counts: spaces,
+"_", "." and "-" inside the entry are dropped, and the text may put any of them between any two characters.
+"Foo Bar", "FooBar", "foo-bar" and "foobar" each match "FooBar", "Foo Bar", "FOO-BAR", "foo_bar" and "f.oo bar"
+(separators at the ends of an entry stay literal). An entry shorter than 3 characters, not counting '*' and spaces,
 or with no letter or digit, is a setup error (exit 2), because it would match nearly every line.
 With no deny list at all the gate fails (exit 2),
 so a local run that skips the private words never looks like a full pass. --allow-missing-denylist runs
@@ -115,16 +116,20 @@ def load_denylist(args, root):
 
 
 MIN_ENTRY = 3  # characters besides "*" and spaces, at least one a letter or digit: "-", "ab" or "---" match too much
-SEP = r"[\s_.-]*"  # between the words of a name: nothing, spaces, "_", "." or "-"
+SEP_CHARS = " \t_.-"
+SEP = r"[\s_.\-]*"  # between any two characters of a name: nothing, or spaces, "_", "." and "-"
 
 
 def name_pattern(entry):
-    """A name's spellings: "Foo Bar", "FooBar", "foo-bar", "foo_bar" and "foo.bar" are one entry. Words split at
-    whitespace and at a lower-to-upper case step; the rest of the entry is matched literally."""
-    words = []
-    for chunk in entry.split():
-        words += re.split(r"(?<=[a-z0-9])(?=[A-Z])", chunk)
-    return SEP.join(re.escape(w) for w in words if w)
+    """One normalisation for every entry form: separators (spaces, "_", ".", "-") inside the entry are dropped,
+    and a spelling may put any run of separators between any two of its characters. So "Foo Bar", "FooBar",
+    "foo-bar", "XMLFoo", "foobar" and "Agent7" each match every joined, spaced, hyphen, underscore or dot
+    spelling of themselves, in any case and in any script. Separators at either end of the entry stay literal
+    ("id_" still needs its "_"), and any other character matches only itself."""
+    lead = len(entry) - len(entry.lstrip(SEP_CHARS))
+    tail = len(entry.rstrip(SEP_CHARS))
+    core = [c for c in entry[lead:tail] if c not in SEP_CHARS]
+    return re.escape(entry[:lead]) + SEP.join(re.escape(c) for c in core) + re.escape(entry[tail:])
 
 
 def check_entries(entries):

@@ -132,17 +132,48 @@ class PlantedCases(unittest.TestCase):
                 f.write("a zq" + "xplantednamesuffix word and the separate words zq" + "x and planted" + "name\n")
             self.assertEqual(gate(path, cwd=d, denylist_value=spaced).returncode, 0)  # boundaries still hold
 
+    def test_denylist_entry_forms_all_normalise_to_one_name(self):
+        # Round 1 of the spacing PR: separators inside an entry, acronyms, all-lowercase joined entries, non-ASCII
+        # case steps and letter-digit steps all missed some spellings. One normalisation: separators inside the
+        # entry are dropped, and any spelling may put separators between any two of its characters.
+        cases = [
+            ("zor" + "bix-quell", ["Zor" + "bix Quell", "Zor" + "bixQuell", "zor" + "bix_quell", "zor" + "bix.quell"]),
+            ("XML" + "Quellz", ["XML" + " Quellz", "xml" + "-quellz", "XML" + "Quellz"]),
+            ("morg" + "dahlx", ["Morg" + " Dahlx", "MORG" + "-DAHLX", "morg" + "_dahlx", "Morg" + "Dahlx"]),
+            ("\u00c4rger" + "Quellx", ["\u00c4rger" + " Quellx", "\u00e4rger" + "-quellx"]),
+            ("Agent" + "7Corpx", ["Agent" + " 7 Corpx", "agent" + "-7-corpx"]),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            for entry, texts in cases:
+                for text in texts:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("see " + text + " here\n")
+                    with self.subTest(entry=entry, text=text):
+                        self.assertEqual(gate(path, cwd=d, denylist_value=entry).returncode, 1)
+            with open(path, "w") as f:
+                f.write("x" + "morgdahlx and morgdahlx" + "y and morg" + " then dahlx\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="morg" + "dahlx").returncode, 0)  # ends keep boundaries
+            with open(path, "w") as f:
+                f.write("an id like zz_12345 and zz12345\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="zz_").returncode, 1)  # a trailing "_" stays literal
+
     def test_a_too_short_denylist_entry_is_a_setup_error(self):
         # 1 Jan 2027: a deny-list secret that held only "-" matched every hyphen and gave 1,520 findings on main.
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "a.md")
             with open(path, "w") as f:
                 f.write("clean-text\n")
-            for value in ("-", "ab", "*x*", "---", WORD + "\n-"):
+            for value in ("-", "ab", "*x*", "---", WORD + "\n-", "Q" + "j", "*" + "Vq" + "*", "W" + " k", WORD + "\n" + "Zy"):
                 with self.subTest(value=value):
                     r = gate(path, cwd=d, denylist_value=value)
                     self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                     self.assertIn("too short", r.stdout + r.stderr)
+                    for entry in value.split("\n"):  # never printed: neither the short entry nor the others
+                        core = entry.strip("* ")
+                        if len(core) >= 2 and core.isalpha():
+                            self.assertNotIn(core, r.stdout + r.stderr)
+                            self.assertNotIn(core.lower(), (r.stdout + r.stderr).lower())
             self.assertEqual(gate(path, cwd=d, denylist_value="abc").returncode, 0)
 
     def test_method_calls_are_not_hosts(self):
