@@ -93,19 +93,18 @@ def rule_not_verified(prose, blocks, head):
     return 'no-not-verified: the Evidence section has no "Not verified" entry'
 
 
-MUTANT_LINE = re.compile(r"\b(killed|survived|equivalent)\b", re.I)
+MUTANT_LINE = re.compile(r"\b(killed|survived)\b", re.I)
 MUTANTS_LABEL = re.compile(r"^\W*mutants?\b", re.I)
 
 
 def rule_mutants(prose, blocks, head):
-    """With --needs-mutants: a "Mutants" label in Evidence, and at least one mutant line (killed, survived or
-    equivalent) under it or in a fenced block (skills/verify/mutate.py prints that block)."""
+    """With --needs-mutants: a "Mutants" label in Evidence, and at least one mutant line (killed or survived) under it or in a fenced block (skills/verify/mutate.py prints that block)."""
     lines = prose + [x for b in blocks for x in b]
     for i, line in enumerate(lines):
         if MUTANTS_LABEL.match(line.replace("*", "")):
             if any(MUTANT_LINE.search(x) for x in lines[i:]):
                 return None
-            return "no-mutants: the Mutants entry lists no mutant (killed, survived or equivalent)"
+            return "no-mutants: the Mutants entry lists no mutant (killed or survived)"
     return 'no-mutants: this PR changes code with branches; Evidence needs a "Mutants" block (skills/verify/mutate.py)'
 
 
