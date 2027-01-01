@@ -106,7 +106,7 @@ class Contribute(unittest.TestCase):
             shutil.copy(os.path.join(ROOT, "scripts", "privacy-gate.py"), os.path.join(repo, "scripts"))
             subprocess.run(["git", "init", "-q", repo], check=True)
             tool = os.path.join(SKILLS, "practices-contribute", "contribute.py")
-            env = {**os.environ, "PRIVACY_DENYLIST": "zq" + "plantedword"}
+            env = {**os.environ, "PRIVACY_DENYLIST": "zq" + "planted" + chr(0x77) + "ord"}
             r = run([sys.executable, "-I", tool, "new", "--repo", repo, "--slug", "small-prs", "--title", "Small PRs"])
             self.assertEqual(r.returncode, 0, r.stderr)
             page = os.path.join(repo, "practices", "small-prs.md")
@@ -118,7 +118,7 @@ class Contribute(unittest.TestCase):
             import re
             text = re.sub(r"<!--.*?-->", "Filled in.", text, flags=re.S)
             with open(page, "w") as f:
-                f.write(text + "\nAsk " + "zq" + "plantedword" + " first.\n")
+                f.write(text + "\nAsk " + "zq" + "planted" + chr(0x77) + "ord" + " first.\n")
             r = run([sys.executable, "-I", tool, "submit", "--repo", repo, "--slug", "small-prs", "--dry-run"], env=env)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("privacy gate failed", r.stderr)
@@ -146,7 +146,7 @@ class Contribute(unittest.TestCase):
     def contribute_setup(self, d, email):
         """A local bare remote with main, and a clone on a branch holding an ungated local commit."""
         ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
-                 "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email, "PRIVACY_DENYLIST": "zq" + "plantedword"}
+                 "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email, "PRIVACY_DENYLIST": "zq" + "planted" + chr(0x77) + "ord"}
 
         def git(*a, cwd=None):
             return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True,

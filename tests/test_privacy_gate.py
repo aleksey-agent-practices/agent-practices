@@ -11,7 +11,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "privacy-gate.py")
-WORD = "zq" + "plantedword"  # the test deny-list entry
+WORD = "zq" + "planted" + chr(0x77) + "ord"  # the test deny-list entry
 
 
 def gate(*args, denylist_value=WORD, cwd=None, ci=None):
@@ -245,7 +245,7 @@ class PlantedCases(unittest.TestCase):
         # the dotless "\u0131" and the dotted "\u0130", so main flagged spellings this head missed. Here the entry's
         # own letters vary: every BMP code point replaces each letter in turn, and whatever main flags must flag.
         g = self.load_gate()
-        for entry in ["Kili" + "mor", "Zorbix" + " Quell", "*" + "vexor", "Agent" + "7"]:
+        for entry in ["Kili" + "mor", "Zorbix" + " Quell", "*" + "vexor", "Agent" + "7", "Sorb" + "ix"]:
             new, old = g.DenyMatcher([entry]), self.main_rule(entry)
             word = entry.strip("*")
             missed = []
@@ -276,7 +276,10 @@ class PlantedCases(unittest.TestCase):
         for order in ("e\u0323\u0302", "e\u0302\u0323"):  # the same in the entry
             with self.subTest(entry=ascii(order)):
                 self.assertTrue(g.DenyMatcher(["Nh" + order + "tam"]).search("nh\u1ec7" + "tam"))
-        self.assertFalse(m.search("Nhe\u0302" + "tam"))  # a missing mark is another name
+        # Since round 5 the skeleton keeps only letters and digits, so accents drop out: a name without its mark
+        # is flagged too. That over-flags, which fails closed.
+        self.assertTrue(m.search("Nhe\u0302" + "tam"))
+        self.assertTrue(m.search("Nhe" + "tam"))
 
     def test_hangul_composed_and_decomposed(self):
         import unicodedata
@@ -338,6 +341,101 @@ class PlantedCases(unittest.TestCase):
                     self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                     self.assertIn("1 binary scanned", r.stdout)
                 os.remove(path)
+
+    def test_no_character_that_is_not_a_letter_or_digit_splits_a_name(self):
+        # Round 5: the skeleton dropped a fixed list of separators, and each review found the next class it left
+        # out (U+2010, U+2212, U+034F, "/", "\u00b7"). Now every BMP code point that is not a letter or digit after
+        # the fold (and the Hangul fillers) is tried between the two words of an entry, singly and doubled.
+        g = self.load_gate()
+        m = g.DenyMatcher(["Zorbix" + " Quell"])
+        missed = []
+        for cp in range(0x10000):
+            if 0xD800 <= cp <= 0xDFFF:
+                continue
+            c = chr(cp)
+            if not all(g.is_sep(f) for f in g.fold(c)[0]):
+                continue
+            for text in ("zorbix" + c + "quell", "a ZORBIX" + c + c + "QUELL b"):
+                if not m.search(text):
+                    missed.append(hex(cp))
+        self.assertEqual(missed[:10], [])
+        for c in ("\u2010", "\u2212", "\u034f", "/", "\u00b7", "\u3164", "\x07", "\u2800"):
+            with self.subTest(c=ascii(c)):
+                self.assertTrue(m.search("Zorbix" + c + "Quell"))
+
+    def test_the_stated_cost_text_joined_by_punctuation_is_flagged(self):
+        # The cost of the letters-and-digits skeleton, stated in the docstring: punctuation between the parts of a
+        # name no longer hides it. Ordinary prose is not flagged: this repository's own files pass with
+        # made-up entries (test_ordinary_text_is_not_flagged).
+        g = self.load_gate()
+        m = g.DenyMatcher(["foo" + "bar"])
+        for text in ("foo/" + "bar", "foo." + "bar()", '"foo" + "' + 'bar"', "f.o.o.b.a.r"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+
+    def test_ordinary_text_is_not_flagged(self):
+        # False positives: every tracked text file of this repository (docs, scripts, tests), scanned with three
+        # made-up entries, has no hit. This file is left out: it spells those entries on purpose.
+        g = self.load_gate()
+        m = g.DenyMatcher(["Zorbix" + " Quell", "Kili" + "mor", "Nh\u1ec7" + "tam"])
+        files = subprocess.run(["git", "-C", ROOT, "ls-files"], capture_output=True, text=True, check=True).stdout.split()
+        hits = []
+        for name in files:
+            if name == "tests/test_privacy_gate.py":
+                continue
+            try:
+                with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                    for number, line in enumerate(f, 1):
+                        if m.search(line):
+                            hits.append(f"{name}:{number}")
+            except (UnicodeDecodeError, IsADirectoryError, FileNotFoundError):
+                continue
+        self.assertGreater(len(files), 20)
+        self.assertEqual(hits, [])
+
+    def test_a_reordered_mark_run_at_a_match_boundary(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["morg" + "dahl"])
+        for text in ("\u0323\u0302morg" + "dahl", "morg" + "dahl\u0302\u0323 x", "x \u0302\u0323morg" + "dahl\u0323\u0302"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(m.search(text))
+        self.assertFalse(m.search("xmorg" + "dahl\u0323\u0302"))  # the ASCII "x" still blocks
+
+    def test_the_blocked_candidate_retry_on_the_skeleton_path(self):
+        # Spellings the literal matcher misses ("-" for the space), so only the skeleton's retry loop can find them.
+        g = self.load_gate()
+        m = g.DenyMatcher(["Zorbix" + " Quell"])
+        self.assertTrue(m.search("xzorbix-" + "quell then zorbix-" + "quell"))
+        self.assertTrue(m.search("zorbix-" + "quellx zorbix-" + "quellxx zorbix-" + "quell"))
+        self.assertFalse(m.search("xzorbix-" + "quell then zorbix-" + "quellx"))
+
+    def test_literal_only_hits_in_commits_staged_files_and_binary_data(self):
+        # The dotless and dotted i are caught by main's literal matcher (IGNORECASE), not the skeleton; check
+        # that path end to end too.
+        entry = "Kili" + "mor"
+        spelled = "K\u0131l\u0131" + "mor"
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                     "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "clean")
+            git("commit", "-q", "--allow-empty", "-m", "mentions " + spelled)
+            r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            with open(os.path.join(d, "s.md"), "w", encoding="utf-8") as f:
+                f.write("see K\u0130L\u0130" + "MOR\n")
+            git("add", "s.md")
+            r = gate("--staged", cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            path = os.path.join(d, "a.bin")
+            with open(path, "wb") as f:
+                f.write(b"\x00\x01" + spelled.encode("utf-8") + b"\x00")
+            r = gate(path, cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("1 binary scanned", r.stdout)
 
     def test_round_three_neighbours(self):
         g = self.load_gate()

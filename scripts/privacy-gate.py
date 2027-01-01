@@ -31,11 +31,12 @@ untracked .privacy-denylist file at the repository root (or --denylist FILE). Li
 comments. An entry is literal text; an alphanumeric end of an entry must sit at a word boundary, so "abc"
 does not match "abcd", while "id_" matches "id_123". A '*' at either end drops that boundary: "abc*" matches
 "AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so any spelling of it counts: the entry
-and each line are both folded (NFKD, full casefold, one code point at a time) and stripped of separators (any Unicode whitespace, format
-characters such as zero-width spaces and soft hyphens, "_", "." and "-"), and the entry is found in the line.
+and each line are both folded (NFKD, full casefold, one code point at a time) and reduced to their letters and
+digits (everything else, such as spaces, dashes, punctuation, invisible characters and accents, is dropped), and
+the entry is found in the line.
 "Foo Bar", "FooBar", "foo-bar" and "foobar" each match "FooBar", "Foo Bar", "FOO-BAR", "foo_bar" and "f.oo bar";
 "Straße" matches "STRASSE", and composed and decomposed accents are equal (separators at the ends of an entry
-stay literal). An entry whose folded form without separators is shorter than 3 characters or has no letter or
+stay literal; so "foobar" also matches "foo/bar"). An entry whose folded form without separators is shorter than 3 characters or has no letter or
 digit ("-", "ab", "1.0") is a setup error (exit 2), because it would match nearly every line.
 With no deny list at all the gate fails (exit 2),
 so a local run that skips the private words never looks like a full pass. --allow-missing-denylist runs
@@ -154,9 +155,15 @@ def fold(text):
 
 
 def is_sep(c):
-    """The one separator set, used on both sides: any Unicode whitespace (NBSP included), any format character
-    (zero-width space, soft hyphen, word joiner: category Cf), "_", "." and "-"."""
-    return c in "_.-" or c.isspace() or unicodedata.category(c) == "Cf"
+    """Used on both sides, after the fold: everything that is NOT a Unicode letter or digit (categories L* and N*)
+    is a separator and drops out of the skeleton. An allow-list of what is kept, so no class of dash, space,
+    invisible, filler, control, punctuation ("/", "\u00b7") or combining mark can split a name. The cost is a few
+    more hits on text such as "foo/bar" for the entry "foobar", which fail closed."""
+    return c in FILLERS or not unicodedata.category(c).startswith(("L", "N"))
+
+
+# Hangul fillers: letters by category, but invisible (Default_Ignorable_Code_Point), so they drop out too.
+FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
 
 
 def skeleton(folded):
