@@ -677,6 +677,318 @@ class ForkCheck(unittest.TestCase):
         self.assertIn("if: github.event_name == 'push'", main_job)
         self.assertIn("secrets.", main_job)
 
+    def test_push_to_main_never_skips_a_required_input(self):
+        """Retro #1 (31 Dec): a gate that skips a required input on main reads green and checked nothing. Every job
+        that runs on a push to main must fail when its input is missing, so no --allow-missing* flag may reach it."""
+        wf = os.path.join(ROOT, ".github", "workflows")
+        names = sorted(n for n in os.listdir(wf) if n.endswith((".yml", ".yaml")))
+        self.assertIn("ci.yml", names)
+        for name in names:
+            with open(os.path.join(wf, name), encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(allow_missing_violations(text), [], name)
+
+
+# The workflows are read with PyYAML (yaml.safe_load), the same YAML GitHub reads, so aliases, quoting, flow and
+# multi-line forms resolve to real values; no text is matched. GitHub's ubuntu runners ship python3-yaml. The rule
+# fails closed: an `on:` value of an unknown shape, or no `on:` at all, counts as push-capable; a job is exempt
+# only when its job-level `if:` is a string that is exactly `github.event_name == 'pull_request'` (bare or in
+# ${{ }}); a file that does not load, a duplicate key, or a `jobs:` that is not a map of maps raises
+# WorkflowUnreadable, so the test errors and never passes.
+try:
+    import yaml
+except ImportError:  # the test must fail, not skip: without PyYAML nothing would be checked
+    yaml = None
+
+PR_ONLY_EVENTS = {"pull_request", "pull_request_target"}  # every other trigger can run on main without a PR
+PR_ONLY_IF = "github.event_name == 'pull_request'"
+
+
+class WorkflowUnreadable(ValueError):
+    pass
+
+
+def _load(text):
+    if yaml is None:
+        raise AssertionError("PyYAML is missing (python3-yaml): the workflow check cannot run, so it fails")
+
+    class StrictLoader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node, deep=False):
+        keys = set()
+        for k, _ in node.value:
+            key = loader.construct_object(k, deep=True)
+            if key in keys:
+                raise WorkflowUnreadable("line %d: duplicate key %r" % (k.start_mark.line + 1, key))
+            keys.add(key)
+        return loader.construct_mapping(node, deep=True)
+    StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    try:
+        return yaml.load(text, Loader=StrictLoader)
+    except yaml.YAMLError as e:
+        raise WorkflowUnreadable(str(e)) from e
+
+
+def _events(on):
+    """The set of trigger names of the loaded `on:` value, or None when its shape is not str, list or map of str."""
+    if isinstance(on, str):
+        names = [on]
+    elif isinstance(on, list):
+        names = on
+    elif isinstance(on, dict):
+        names = list(on)
+    else:
+        return None
+    return set(names) if names and all(isinstance(n, str) for n in names) else None
+
+
+def _exempt(cond):
+    if not isinstance(cond, str):
+        return False
+    cond = cond.strip()
+    if cond.startswith("${{") and cond.endswith("}}"):
+        cond = cond[3:-2].strip()
+    return cond == PR_ONLY_IF
+
+
+def _strings(value):
+    """Every string in a loaded value: map keys and values, list items, scalars."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v)
+
+
+def read_workflow(text):
+    """(events or None, [(job, exempt, strings)], strings outside jobs) of one workflow file."""
+    doc = _load(text)
+    if not isinstance(doc, dict):
+        raise WorkflowUnreadable("not a map at the top level")
+    ons = [k for k in doc if k is True or k == "on"]  # YAML 1.1 reads a bare `on` key as the boolean True
+    if len(ons) > 1:
+        raise WorkflowUnreadable("on: twice (as `on` and as true)")
+    events = _events(doc[ons[0]]) if ons else None
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs or not all(isinstance(j, dict) for j in jobs.values()):
+        raise WorkflowUnreadable("jobs: is not a non-empty map of jobs")
+    out = [(str(name), _exempt(job.get("if")), list(_strings(job))) for name, job in jobs.items()]
+    outside = [s for k, v in doc.items() if k != "jobs" for s in _strings(v)]
+    return events, out, outside
+
+
+def push_capable(events):
+    return events is None or bool(events - PR_ONLY_EVENTS)
+
+
+def allow_missing_violations(text):
+    """Names of the jobs that can run on main without a pull request (a push, or any trigger but pull_request and
+    pull_request_target) and pass an --allow-missing* flag; "(outside jobs)" for one in the workflow's top level."""
+    events, jobs, outside = read_workflow(text)
+    if not push_capable(events):
+        return []
+    out = [name for name, exempt, strings in jobs if not exempt and any("--allow-missing" in s for s in strings)]
+    if any("--allow-missing" in s for s in outside):
+        out.append("(outside jobs)")
+    return out
+
+
+FLAG = "python3 -I scripts/privacy-gate.py --allow-missing-denylist"
+
+
+def workflow(on, job_if=None, steps=None, header="name: t\n", job="gate"):
+    """A sample workflow: `on` is the raw on: block, one job `job` whose steps pass FLAG unless steps is given."""
+    lines = [header + on.rstrip("\n"), "", "jobs:", "  %s:" % job]
+    if job_if is not None:
+        lines.append("    if: " + job_if)
+    lines.append("    runs-on: ubuntu-latest")
+    lines.append("    steps:")
+    lines.extend(steps if steps is not None else ["      - run: " + FLAG])
+    return "\n".join(lines) + "\n"
+
+
+class PushJobReader(unittest.TestCase):
+    """The workflow reader behind test_push_to_main_never_skips_a_required_input (review round 1 of #10): each
+    evasion form a reviewer named must still be seen as a push-capable job passing the flag."""
+
+    PUSH = "on:\n  push:\n    branches: [main]\n"
+
+    def flagged(self, text):
+        return allow_missing_violations(text)
+
+    # what a job-level pull_request-only `if:` may exempt, and nothing more
+    def test_compound_job_if_is_push_capable(self):
+        text = workflow(self.PUSH, job_if="github.event_name == 'pull_request' || github.ref == 'refs/heads/main'")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    def test_step_level_if_does_not_exempt_the_job(self):
+        steps = ["      - if: github.event_name == 'pull_request'", "        run: echo pr",
+                 "      - run: " + FLAG]
+        self.assertEqual(self.flagged(workflow(self.PUSH, steps=steps)), ["gate"])
+
+    def test_if_text_in_a_comment_does_not_exempt_the_job(self):
+        steps = ["      # if: github.event_name == 'pull_request'", "      - run: " + FLAG]
+        self.assertEqual(self.flagged(workflow(self.PUSH, steps=steps)), ["gate"])
+
+    def test_if_in_a_trailing_comment_does_not_exempt_the_job(self):
+        text = workflow(self.PUSH, job_if="always()  # if: github.event_name == 'pull_request'")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    # every form of on: that includes push
+    def test_on_push_scalar(self):
+        self.assertEqual(self.flagged(workflow("on: push\n")), ["gate"])
+
+    def test_on_push_flow_list(self):
+        self.assertEqual(self.flagged(workflow("on: [pull_request, push]\n")), ["gate"])
+
+    def test_on_push_flow_map(self):
+        self.assertEqual(self.flagged(workflow("on: {pull_request: {}, push: {branches: [main]}}\n")), ["gate"])
+
+    def test_on_push_block_list(self):
+        self.assertEqual(self.flagged(workflow("on:\n  - pull_request\n  - push\n")), ["gate"])
+
+    def test_jobs_word_in_a_comment_above_on(self):
+        text = workflow(self.PUSH, header="name: t\n# the jobs: below run on pushes too\n")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    def test_crlf_line_endings(self):
+        self.assertEqual(self.flagged(workflow(self.PUSH).replace("\n", "\r\n")), ["gate"])
+
+    def test_job_key_with_a_trailing_comment_is_its_own_job(self):
+        steps = ["      - run: echo pr", "", "  main-gate:  # runs on push", "    runs-on: ubuntu-latest",
+                 "    steps:", "      - run: " + FLAG]
+        text = workflow(self.PUSH, job_if="github.event_name == 'pull_request'", steps=steps)
+        self.assertEqual(self.flagged(text), ["main-gate"])
+
+    def test_unreadable_on_counts_as_push_capable(self):
+        # an on: value of any shape but str, list or map of names fails closed: the workflow is scanned
+        for on in ("on: 42\n", "on: [push, [pull_request]]\n", "on:\n", "on: []\n"):
+            with self.subTest(on=on):
+                self.assertEqual(self.flagged(workflow(on)), ["gate"])
+
+    def test_bare_and_quoted_on_keys_are_both_read(self):
+        # YAML 1.1 loads a bare `on` key as the boolean True; a quoted "on" stays a string
+        self.assertEqual(read_workflow(workflow("on: pull_request\n"))[0], {"pull_request"})
+        self.assertEqual(read_workflow(workflow("'on': pull_request\n"))[0], {"pull_request"})
+
+    def test_no_on_key_counts_as_push_capable(self):
+        self.assertEqual(self.flagged(workflow("")), ["gate"])
+
+    def test_other_triggers_count_as_push_capable(self):
+        # schedule, workflow_dispatch and the rest run on a branch (main included) without a pull request
+        self.assertEqual(self.flagged(workflow("on:\n  schedule:\n    - cron: '0 3 * * *'\n")), ["gate"])
+
+    def test_multi_line_or_other_if_is_not_exempt(self):
+        for job_if in ("|\n      github.event_name == 'pull_request'\n      || github.event_name == 'push'",
+                       "github.event_name != 'pull_request'", "github.event_name == 'pull_request_target'",
+                       "[github.event_name == 'pull_request']", "true"):
+            with self.subTest(job_if=job_if):
+                self.assertEqual(self.flagged(workflow(self.PUSH, job_if=job_if)), ["gate"])
+
+    def test_compact_step_list_if_does_not_exempt_the_job(self):
+        # a step list at the job's own key indent: `- if:` is a step's if:, not the job's
+        text = workflow(self.PUSH, steps=[]).replace(
+            "    steps:\n", "    steps:\n    - if: github.event_name == 'pull_request'\n      run: " + FLAG + "\n")
+        self.assertEqual(self.flagged(text), ["gate"])
+
+    def test_flag_outside_jobs_is_seen(self):
+        text = workflow(self.PUSH, steps=["      - run: python3 -I scripts/privacy-gate.py $ARGS"],
+                        header="name: t\nenv:\n  ARGS: --allow-missing-denylist\n")
+        self.assertEqual(self.flagged(text), ["(outside jobs)"])
+
+    def test_unreadable_jobs_raise(self):
+        on_twice = workflow(self.PUSH).replace("jobs:", "'on': pull_request\njobs:")
+        for text in ("name: t\non: push\njobs: {}\n",  # no job at all
+                     "name: t\non: push\n",  # no jobs: key
+                     workflow(self.PUSH).replace("    runs-on:", "    if: always()\n    runs-on:").replace(
+                         "    if: always()", "    if: github.event_name == 'pull_request'\n    if: always()"),
+                     workflow(self.PUSH).replace("jobs:", "jobs:\n  gate: run-this\n  other:"),  # a job not a map
+                     workflow("on: *events\n"),  # an undefined alias
+                     workflow(self.PUSH) + "---\nname: second\n",  # two documents
+                     on_twice,  # on as true and as "on"
+                     "- just\n- a list\n"):
+            with self.subTest(text=text[:40]):
+                with self.assertRaises(WorkflowUnreadable):
+                    allow_missing_violations(text)
+
+    def test_duplicate_if_key_cannot_hide_the_last_value(self):
+        # PyYAML alone keeps the last of two equal keys; the strict loader refuses both orders
+        for first, second in (("github.event_name == 'pull_request'", "always()"),
+                              ("always()", "github.event_name == 'pull_request'")):
+            text = workflow(self.PUSH, job_if=first).replace("    runs-on:", "    if: %s\n    runs-on:" % second)
+            with self.assertRaises(WorkflowUnreadable):
+                allow_missing_violations(text)
+
+    def test_flag_and_if_look_alike_inside_a_run_block(self):
+        # text inside a run: | body is the step's string, never the job's if:, and a flag there is seen
+        for look_alike in ("if: github.event_name == 'pull_request'", "# if: github.event_name == 'pull_request'"):
+            steps = ["      - run: |", "          " + look_alike, "          " + FLAG]
+            with self.subTest(look_alike=look_alike):
+                self.assertEqual(self.flagged(workflow(self.PUSH, steps=steps)), ["gate"])
+
+    def test_missing_pyyaml_fails_not_skips(self):
+        global yaml
+        saved, yaml = yaml, None
+        try:
+            with self.assertRaisesRegex(AssertionError, "PyYAML is missing"):
+                allow_missing_violations(workflow(self.PUSH))
+        finally:
+            yaml = saved
+
+    # round 2 of #10: each form the hand-written reader lost
+    def test_multi_line_plain_if_with_a_push_branch_is_not_exempt(self):
+        job_if = "github.event_name == 'pull_request'\n      || github.event_name == 'push'"
+        self.assertEqual(self.flagged(workflow(self.PUSH, job_if=job_if)), ["gate"])
+
+    def test_quoted_brace_in_a_flow_map_does_not_hide_push(self):
+        on = "on: {pull_request: {paths: ['{']}, push: {paths-ignore: ['}']}}\n"
+        self.assertEqual(self.flagged(workflow(on)), ["gate"])
+
+    def test_flag_reused_through_an_alias_is_seen_in_the_push_job(self):
+        text = ("name: t\non: [push, pull_request]\n\njobs:\n"
+                "  pr:\n    if: github.event_name == 'pull_request'\n    runs-on: ubuntu-latest\n"
+                "    steps: &gate\n      - run: " + FLAG + "\n"
+                "  main:\n    runs-on: ubuntu-latest\n    steps: *gate\n")
+        self.assertEqual(self.flagged(text), ["main"])
+
+    # what must stay exempt, so the rule is not simply "flag everything"
+    def test_pull_request_only_job_is_exempt(self):
+        for job_if in ("github.event_name == 'pull_request'", "${{ github.event_name == 'pull_request' }}",
+                       "github.event_name == 'pull_request'  # a trailing comment",
+                       "\"github.event_name == 'pull_request'\"",  # YAML quoting: the same string
+                       ">-\n      github.event_name == 'pull_request'"):  # folded: the same string
+            with self.subTest(job_if=job_if):
+                self.assertEqual(self.flagged(workflow("on: [push, pull_request]\n", job_if=job_if)), [])
+
+    def test_pull_request_only_workflow_is_not_scanned(self):
+        for on in ("on: pull_request_target\n", "on:\n  pull_request:\n    types: [opened]\n",
+                   "on: [pull_request, pull_request_target]\n", "on: {pull_request: {branches: [main]}}\n"):
+            with self.subTest(on=on):
+                self.assertEqual(read_workflow(workflow(on))[0] - PR_ONLY_EVENTS, set())
+                self.assertEqual(self.flagged(workflow(on)), [])
+
+    def test_flag_in_a_comment_line_is_ignored(self):
+        steps = ["      # no --allow-missing-denylist here", "      - run: python3 -I scripts/privacy-gate.py"]
+        self.assertEqual(self.flagged(workflow(self.PUSH, steps=steps)), [])
+
+    def test_real_ci_workflow_is_read_as_expected(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            events, jobs, _ = read_workflow(f.read())
+        self.assertEqual(events, {"pull_request", "push"})
+        self.assertEqual([(name, exempt) for name, exempt, _ in jobs],
+                         [("privacy-gate", True), ("privacy-gate-main", False), ("tests", False)])
+        strings = {name: "\n".join(found) for name, _, found in jobs}
+        self.assertIn('python3 -I scripts/privacy-gate.py --commits "$range"', strings["privacy-gate-main"])
+        # the pull request job keeps its flag (it is exempt, not unread)
+        self.assertIn("privacy-gate.py --allow-missing-denylist", strings["privacy-gate"])
+        with open(os.path.join(ROOT, ".github", "workflows", "privacy-gate-target.yml")) as f:
+            self.assertEqual(read_workflow(f.read())[0], {"pull_request_target"})
+
 
 class CleanSeed(unittest.TestCase):
     def test_repo_passes(self):
