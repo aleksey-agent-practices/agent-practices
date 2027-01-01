@@ -203,8 +203,11 @@ def is_guard(path):
     return any(fnmatch.fnmatch(path, pattern) for pattern in GUARDED)
 
 
-# The parent owns the output path. A loader or fixture failure is not an
-# observation about a test body, even if unittest reports it as an error.
+# The parent owns the output path. A fixture failure is not an observation
+# about a test body, even if unittest reports it as an error. A test module
+# that cannot be imported is recorded as "load-error" under the loader's id:
+# the parent counts it as a kill only when that module loaded and passed on
+# the baseline (the mutant broke the import).
 UNITTEST = r"""
 import json, os, sys, unittest
 output = os.environ.pop("MUTATION_RESULTS")
@@ -219,7 +222,8 @@ class Result(unittest.TextTestResult):
     def startTest(self, test):
         super().startTest(test)
         if isinstance(test, unittest.loader._FailedTest):
-            self.invalid = True
+            self.records.append([test.id(), "load-error"])
+            return
         self.records.append([test.id(), None])
 
     def addSuccess(self, test):
@@ -268,6 +272,9 @@ class NotJudged(Exception):
     pass
 
 
+LOAD_ERROR_PREFIX = "unittest.loader._FailedTest."
+
+
 def read_results(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -281,7 +288,7 @@ def read_results(path):
         if not isinstance(pair, list) or len(pair) != 2:
             raise NotJudged("invalid test record")
         name, status = pair
-        if not isinstance(name, str) or not name or name in results or status not in ("pass", "fail", "error", "skip"):
+        if not isinstance(name, str) or not name or name in results or status not in ("pass", "fail", "error", "skip", "load-error"):
             raise NotJudged("invalid or duplicate test result")
         results[name] = status
     return results
@@ -298,7 +305,18 @@ def run_tests(cmd, snapshot, path, source, timeout, deadline):
                 fh.write(source)
         with tempfile.NamedTemporaryFile(dir=d, delete=False) as out:
             result = out.name
-        env = dict(os.environ, MUTATION_RESULTS=result, PYTHONDONTWRITEBYTECODE="1")
+        # Nothing a run writes outside its copy may reach the next run: HOME, the temporary directory and
+        # the cache and config locations are fresh, empty directories inside this run's own directory.
+        scratch = {}
+        for name in ("home", "tmp", "cache", "config", "data", "state"):
+            scratch[name] = os.path.join(d, name)
+            os.mkdir(scratch[name])
+        env = dict(os.environ, MUTATION_RESULTS=result, PYTHONDONTWRITEBYTECODE="1",
+                   HOME=scratch["home"], TMPDIR=scratch["tmp"], TMP=scratch["tmp"], TEMP=scratch["tmp"],
+                   XDG_CACHE_HOME=scratch["cache"], XDG_CONFIG_HOME=scratch["config"],
+                   XDG_DATA_HOME=scratch["data"], XDG_STATE_HOME=scratch["state"])
+        for name in ("PYTHONPYCACHEPREFIX", "PYTHONSTARTUP", "PYTHONUSERBASE", "PIP_CACHE_DIR"):
+            env.pop(name, None)
         remaining = min(timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise NotJudged("budget exhausted")
@@ -325,8 +343,21 @@ def run_tests(cmd, snapshot, path, source, timeout, deadline):
 def killed_by(baseline, observed):
     # A fail-fast run may stop at the first changed outcome. A survivor must
     # reproduce the entire baseline, including skips.
-    if observed.keys() - baseline.keys():
+    loads = {t for t, status in observed.items() if status == "load-error"}
+    if observed.keys() - baseline.keys() - loads:
         raise NotJudged("unknown test id")
+    for name in sorted(loads):
+        # The mutant broke the import of a test module that loaded and passed on the baseline.
+        module = name[len(LOAD_ERROR_PREFIX):] if name.startswith(LOAD_ERROR_PREFIX) else ""
+        if not module or name in baseline:
+            raise NotJudged("load error without a baseline module")
+        # unittest names a failed dotted import by its last part ("tests.test_g" fails as "test_g").
+        def in_module(test):
+            mod = test.split(".")[:-2]
+            return bool(mod) and (".".join(mod) == module or mod[-1] == module)
+        if not any(in_module(t) and status == "pass" for t, status in baseline.items()):
+            raise NotJudged("load error in a module with no passing baseline test")
+        return name
     for test, status in observed.items():
         if baseline[test] == "pass" and status in ("fail", "error"):
             return test
@@ -438,7 +469,7 @@ def sample(a, files, cmd, seed, started, snapshot):
         stage = "baseline"
         try:
             baseline = run(None)
-            if "pass" not in baseline.values() or any(v in ("fail", "error") for v in baseline.values()):
+            if "pass" not in baseline.values() or any(v in ("fail", "error", "load-error") for v in baseline.values()):
                 raise NotJudged("tests fail without any mutant or none passed")
             if guard:
                 stage = "canary"

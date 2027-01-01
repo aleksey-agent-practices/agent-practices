@@ -56,3 +56,7 @@ It reads the PR body on stdin and fails (exit 1) when: there is no `## Evidence`
 artifact (a link or a file path such as `.png`, `.mp4`, `.log`) and no command output (a fenced block); it has
 no `Commit:` line with a SHA, or (with `--head`) that SHA is not the PR head; it has no non-empty "Not verified"
 entry. HTML comments are ignored. It checks the shape, not the truth: the reviewer still opens the artifacts.
+
+## What mutate.py guards against
+
+The mutation gate catches accidentally weak tests on guard files, not a hostile author. Its threat model, what holds and its known limits are in `docs/mutate.md`.

@@ -330,6 +330,76 @@ with open(os.environ["MUTATION_RESULTS"], "w") as f:
 """
 
 
+class RoundSeven(unittest.TestCase):
+    """Review round 6 of the mutation PR: the narrow round under the weak-tests threat model (docs/mutate.md)."""
+
+    def test_usage_errors_exit_two(self):
+        # mutate.py:360 (no test command) and :346 (no --base) were survivors: no test ran the CLI without them.
+        r = Repo()
+        self.addCleanup(r.close)
+        p = r.run("mutate.py", "--base", r.base)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("give the test command", p.stderr)
+        p = r.run("mutate.py", "--base", r.base, "--")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        p = r.run("mutate.py", "--", "auto")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("--base", p.stderr)
+
+    def test_a_load_error_is_a_kill_only_for_a_module_that_passed_on_the_baseline(self):
+        m = load(self, "mutate.py")
+        with tempfile.NamedTemporaryFile(mode="w") as f:
+            f.write('[["unittest.loader._FailedTest.tests.test_g", "load-error"]]')
+            f.flush()
+            self.assertEqual(m.read_results(f.name), {"unittest.loader._FailedTest.tests.test_g": "load-error"})
+        broken = {"unittest.loader._FailedTest.tests.test_g": "load-error"}
+        self.assertEqual(m.killed_by({"tests.test_g.T.test_a": "pass"}, broken),
+                         "unittest.loader._FailedTest.tests.test_g")
+        self.assertEqual(m.killed_by({"tests.test_g.T.test_a": "pass"}, {"unittest.loader._FailedTest.test_g": "load-error"}),
+                         "unittest.loader._FailedTest.test_g")
+        for baseline in ({"tests.test_g.T.test_a": "skip"}, {"tests.test_other.T.test_a": "pass"},
+                         {"tests.test_gx.T.test_a": "pass"}, {"test_g": "pass"}):
+            with self.subTest(baseline=baseline), self.assertRaises(m.NotJudged):
+                m.killed_by(baseline, broken)
+        with self.assertRaises(m.NotJudged):
+            m.killed_by({"x": "pass"}, {"unittest.loader.other": "load-error"})
+
+    def test_a_mutant_that_breaks_the_import_is_killed(self):
+        # mutate.py:220: a mutant that made the guard's module raise at import made the test module a _FailedTest;
+        # that was "not judged", so a guard with module-level checks could never pass the gate.
+        guard = ('MODE = "strict"\nif MODE != "strict":\n    raise ImportError("bad mode")\n\n\n'
+                 'def allowed(cmd):\n    return True\n')
+        r = Repo(head={"hooks/push_guard.py": guard, "tests/test_push_guard.py": TEST_BASE})
+        self.addCleanup(r.close)
+        p = r.run("mutate.py", "--base", r.base, "--guard-only", "--", "auto")
+        self.assertIn("hooks/push_guard.py:2:", p.stdout)
+        line = [l for l in p.stdout.splitlines() if "hooks/push_guard.py:2:" in l][0]
+        self.assertTrue(line.endswith(": killed"), p.stdout + p.stderr)
+        self.assertNotIn("not judged (", p.stdout)
+
+    def test_each_run_gets_a_fresh_home_and_temporary_directory(self):
+        # mutate.py:301: runs inherited HOME and TMPDIR, so state one run left there reached the next run.
+        test = ("import os, tempfile, unittest\n\n\nclass State(unittest.TestCase):\n"
+                "    def test_no_state_from_an_earlier_run(self):\n"
+                "        for where in (os.environ['HOME'], tempfile.gettempdir(), os.environ.get('XDG_CACHE_HOME', '')):\n"
+                "            if where:\n"
+                "                marker = os.path.join(where, 'mutants-marker')\n"
+                "                self.assertFalse(os.path.exists(marker), where)\n"
+                "                open(marker, 'w').close()\n")
+        r = Repo(head={"hooks/push_guard.py": GUARD_HEAD, "tests/test_push_guard.py": TEST_BASE + RED_TEST,
+                       "tests/test_state.py": test})
+        self.addCleanup(r.close)
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as tmp:
+            env = {**ENV, "HOME": home, "TMPDIR": tmp, "XDG_CACHE_HOME": os.path.join(home, ".cache")}
+            p = subprocess.run([sys.executable, "-I", os.path.join(VERIFY, "mutate.py"), "--base", r.base,
+                                "--guard-only", "--", sys.executable, "-m", "unittest", "discover", "-s", "tests"],
+                               cwd=r.d, env=env, capture_output=True, text=True, timeout=300)
+            self.assertIn("canary survived", p.stdout, p.stdout + p.stderr)
+            self.assertNotIn("not judged (", p.stdout)
+            self.assertEqual(os.listdir(home), [])
+            self.assertEqual(os.listdir(tmp), [])
+
+
 class GuardOutcomes(unittest.TestCase):
     def repo(self, path, text):
         r = Repo(base={path: "a = False\n"}, head={path: text})
@@ -425,9 +495,17 @@ class GuardOutcomes(unittest.TestCase):
             self.reject(r, "not judged", ("auto",))
 
     def test_import_error_before_test(self):
-        r = self.repo("hooks/policy.py", "if False: raise ImportError()\n")
+        # Since round 7 a mutant that breaks the import is a kill (mutate.py:220). A test that only imports the
+        # guard still fails the gate: the mutants inside its functions survive.
+        r = self.repo("hooks/policy.py", "if False: raise ImportError()\n\n\ndef allowed(cmd):\n    return cmd != 'x'\n")
         r.write("tests/test_policy.py", "from hooks import policy\n" + NOOP_TEST)
-        self.reject(r, "not judged", ("auto",))
+        r.git("add", "-A")
+        r.git("commit", "-qm", "test")
+        p = r.run("mutate.py", "--base", r.base, "--guard-only", "--", "auto")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("`hooks/policy.py:1:1` if: killed", p.stdout)
+        self.assertIn("survived (guard file)", p.stdout)
+        self.assertNotIn("not judged (", p.stdout)
 
     def test_baseline_budget(self):
         r = self.repo("hooks/check.py", "a = True\n")
