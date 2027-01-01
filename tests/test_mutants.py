@@ -162,6 +162,55 @@ class ComparisonAndMutation(unittest.TestCase):
                 self.assertEqual(run.call_count, 6)
 
 
+class ComparisonEdgeCases(unittest.TestCase):
+    def repo(self, **kwargs):
+        r = Repo(**kwargs)
+        self.addCleanup(r.close)
+        return r
+
+    def test_guard_under_symlinked_directory(self):
+        path = "hooks/nested/check.py"
+        r = self.repo(base={path: "flag = False\n"}, head={path: "flag = True\n"})
+        with contextlib.chdir(r.d):
+            os.rename("hooks/nested", "real")
+            os.symlink("../real", "hooks/nested")
+            self.assertFalse(os.path.islink(path))
+            self.assertEqual(load(self, "mutate.py").changed_lines(r.base)[path], "symlink")
+
+    def test_one_failed_baseline_counts_once(self):
+        r = self.repo(base={"hooks/policy.py": "# before\n"},
+                      head={"hooks/policy.py": "a = True\nb = False\n",
+                            "tests/test_policy.py": NOOP_TEST.replace("pass", "self.fail()")})
+        p = r.run("mutate.py", "--base", r.base, "--guard-only", "--", "auto")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("baseline tests fail", p.stdout)
+        self.assertIn("0 killed, 0 survived, 1 guard failures", p.stdout)
+        self.assertIn("2 not judged, 0 not sampled", p.stdout)
+
+    def test_deleted_test_is_not_selected(self):
+        r = self.repo(base={"tests/test_removed.py": NOOP_TEST}, head={"tests/test_removed.py": None})
+        with contextlib.chdir(r.d):
+            self.assertEqual(load(self, "red-on-base.py").changed_test_files(r.base), [])
+
+    def test_test_prefix_and_python_suffix_are_both_required(self):
+        r = self.repo(head={"tests/helper.py": NOOP_TEST, "tests/test_notes.txt": NOOP_TEST,
+                            "tests/test_valid.py": NOOP_TEST})
+        with contextlib.chdir(r.d):
+            self.assertEqual(load(self, "red-on-base.py").changed_test_files(r.base),
+                             [("tests/test_valid.py", None)])
+
+    def test_test_output_cannot_override_runner_result(self):
+        noisy = NOOP_TEST.replace("pass", r"print('\nRESULT fail')")
+        r = self.repo(head={"tests/test_noisy.py": noisy})
+        p = r.run("red-on-base.py", "--base", r.base)
+        self.assertIn("Noop.test_nothing` | GREEN on base, passes on head", p.stdout)
+
+    def test_first_test_directory_on_head(self):
+        r = self.repo(base={"README.md": "before\n"}, head={"tests/test_first.py": NOOP_TEST})
+        p = r.run("red-on-base.py", "--base", r.base)
+        self.assertIn("tests/test_first.py::Noop.test_nothing` | GREEN on base, passes on head", p.stdout)
+
+
 class RedOnBase(unittest.TestCase):
     def check(self, test_head="", *args, **repo):
         r = Repo(test_head, **repo)
