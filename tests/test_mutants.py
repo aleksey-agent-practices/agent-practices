@@ -633,6 +633,7 @@ class EvidenceNeedsMutants(unittest.TestCase):
                               capture_output=True, text=True)
 
     def test_missing_mutants_block_fails_only_when_needed(self):
+        self.assertEqual(load(self, "evidence.py").check(self.BODY), [])
         self.assertEqual(self.run_ev(self.BODY).returncode, 0)
         p = self.run_ev(self.BODY, "--needs-mutants")
         self.assertEqual(p.returncode, 1)
