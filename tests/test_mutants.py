@@ -712,6 +712,79 @@ class Mutate(unittest.TestCase):
             r.close()
 
 
+class MutationBootstrap(unittest.TestCase):
+    TOOL = "skills/verify/mutate.py"
+    NOTICE = ("bootstrap: no mutation gate on the base yet; this PR adds it; "
+              "later PRs are judged by the base's copy")
+    HEAD = "print('head ran')\nraise SystemExit(1)\n"
+    BASE = "print('base ran')\nraise SystemExit(7)\n"
+
+    def step(self, base, head, *, remove_checkout=False, bad_ref=False):
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml")) as f:
+            step = f.read().split("name: Mutation sample on changed lines")[1].split("run: |\n")[1]
+        script = textwrap.dedent(step.split("      - name: Red on base")[0])
+        files = {"README.md": "fixture\n", "scripts/ledger-lint.py": "# no guard list\n"}
+        if base is not None:
+            files[self.TOOL] = base
+        r = Repo(base=files, head={self.TOOL: head})
+        self.addCleanup(r.close)
+        with tempfile.TemporaryDirectory() as d:
+            checkout = os.path.join(d, "base")
+            r.git("worktree", "add", "--detach", checkout, r.base)
+            if remove_checkout:
+                os.unlink(os.path.join(checkout, self.TOOL))
+            work = os.path.join(d, "head")
+            shutil.copytree(r.d, work)
+            summary = os.path.join(d, "summary")
+            env = dict(ENV, BASE_SHA="unknown-ref" if bad_ref else r.base, PR_NUMBER="14",
+                       GITHUB_STEP_SUMMARY=summary)
+            p = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=work, env=env,
+                               text=True, capture_output=True, timeout=30)
+            if not p.returncode:
+                with open(summary) as f:
+                    self.assertIn(self.NOTICE, f.read())
+            return p
+
+    def test_absent_base_reports_head_failure(self):
+        p = self.step(None, self.HEAD)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("::notice::" + self.NOTICE, p.stdout)
+        self.assertIn("head ran", p.stdout)
+
+    def test_base_error_propagates_after_head_replacement(self):
+        p = self.step(self.BASE, self.HEAD)
+        self.assertEqual(p.returncode, 7, p.stderr)
+        self.assertIn("base ran", p.stdout)
+        self.assertNotIn("head ran", p.stdout)
+        self.assertNotIn(self.NOTICE, p.stdout)
+
+    def test_head_deletion_still_runs_base(self):
+        p = self.step(self.BASE, None)
+        self.assertEqual(p.returncode, 7, p.stderr)
+        self.assertIn("base ran", p.stdout)
+        self.assertNotIn(self.NOTICE, p.stdout)
+
+    def test_missing_base_patterns_cannot_bootstrap(self):
+        with open(os.path.join(VERIFY, "mutate.py")) as f:
+            p = self.step(f.read(), self.HEAD)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("GUARDED", p.stderr)
+        self.assertNotIn("head ran", p.stdout)
+        self.assertNotIn(self.NOTICE, p.stdout)
+
+    def test_missing_checkout_cannot_bootstrap(self):
+        p = self.step(self.BASE, self.HEAD, remove_checkout=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("head ran", p.stdout)
+        self.assertNotIn(self.NOTICE, p.stdout)
+
+    def test_tree_lookup_error_cannot_bootstrap(self):
+        p = self.step(None, self.HEAD, bad_ref=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("head ran", p.stdout)
+        self.assertNotIn(self.NOTICE, p.stdout)
+
+
 class Workflow(unittest.TestCase):
     def mutants_job(self):
         with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
@@ -726,7 +799,7 @@ class Workflow(unittest.TestCase):
         """A pipe into tee would hide the verifier's exit code (no pipefail), so the job could never fail."""
         job = self.mutants_job()
         runs = [l for l in job if "python3 -I " in l]
-        self.assertEqual(len(runs), 2, job)
+        self.assertEqual(len(runs), 3, job)
         for l in runs:
             self.assertNotIn("|", l)
             self.assertIn('--summary "$GITHUB_STEP_SUMMARY"', l)

@@ -94,10 +94,21 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          if [ ! -f ../base/skills/verify/mutate.py ]; then
-            echo "Mutation gate unavailable at base $BASE_SHA. No trusted sampler." >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+          # One-time bootstrap for the PR introducing the sampler. Only a successful
+          # lookup with no entry in the base commit permits a report from the head.
+          # Once on main, a broken checkout or gate must fail without a fallback.
+          entry=$(git -C ../base ls-tree "$BASE_SHA" -- skills/verify/mutate.py)
+          if [ -z "$entry" ]; then
+            notice="bootstrap: no mutation gate on the base yet; this PR adds it; later PRs are judged by the base's copy"
+            echo "::notice::$notice"
+            echo "$notice" >> "$GITHUB_STEP_SUMMARY"
+            if ! timeout --kill-after=5s 600s python3 -I skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto; then
+              echo "Bootstrap report only. The head sampler returned a nonzero status." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
           fi
+          test -f ../base/skills/verify/mutate.py
+          test ! -L ../base/skills/verify/mutate.py
           python3 -I ../base/skills/verify/mutate.py --base "$BASE_SHA" --seed "$PR_NUMBER" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto
       - name: Red on base (report only, not a gate)
         if: always() && !cancelled()
