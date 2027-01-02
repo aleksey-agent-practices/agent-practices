@@ -23,7 +23,8 @@ name: privacy-gate-pr
 #   only, never the deny list (the fork's author controls the input and reads the result). It never posts
 #   "privacy-gate-pr", so a fork pull request cannot pass the required check on its own; docs/privacy-gate-pr.md
 #   says how a maintainer takes one in.
-# Each job has its own concurrency group and nothing is cancelled. Deny-list hits print only a count
+# Each job has its own concurrency group, with cancel-in-progress false: a running job is never cancelled (GitHub
+# can still replace a pending run of the same group with a newer one). Deny-list hits print only a count
 # (--hide-denylist-locations): this repository's logs are public.
 
 on:

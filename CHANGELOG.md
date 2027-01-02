@@ -20,8 +20,8 @@
   from this repository get `privacy-gate-pr` (the deny list), posted with the privacy-gate GitHub App's token so
   the ruleset can require it from that App only. Forks get `privacy-gate-fork` (built-in rules); the two never
   share a context. Owner steps: `docs/privacy-gate-pr.md`.
-- CI: the pull_request_target jobs (deny list, forks) move to `.github/workflows/privacy-gate-target.yml` and
-  no longer check out the pull request at all: the base commit is the worktree and the change is fetched as git
+- CI (replaced by `.github/workflows/privacy-gate-pr.yml`, above; that workflow never started): the
+  pull_request_target jobs (deny list, forks) move to `privacy-gate-target.yml` and no longer check out the pull request at all: the base commit is the worktree and the change is fetched as git
   objects, as `scripts/check-fork-pr.sh` does. `ci.yml` keeps only `pull_request` and `push` jobs. Deny-list
   hits on pull requests print a count only (public logs). A test pins both rules.
 

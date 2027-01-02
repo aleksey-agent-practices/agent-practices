@@ -31,17 +31,24 @@ poster satisfies it.
 2. **Set three secrets in the `privacy-gate` environment** (deployment branches: `main` only):
    `PRIVACY_DENYLIST` (the deny list, one entry per line), `PRIVACY_GATE_APP_CLIENT_ID` (the App's Client ID)
    and `PRIVACY_GATE_APP_KEY` (a private key generated for the App).
-3. **Require the check in the ruleset for `main`.** Add the rule "Require status checks to pass", with the
+3. **Check the first pull requests after steps 1 and 2.** The workflow cannot run before it is on main
+   (`workflow_run` only runs from the default branch). Never test with a real deny-list word: this repository
+   is public, so anything in a pull request is published for good. Use a synthetic canary instead:
+   - make a random string, for example `canary-` followed by `openssl rand -hex 8`, and add it as one more
+     line of `PRIVACY_DENYLIST`;
+   - open a pull request from a branch in this repository that adds only that string to a scratch file;
+   - check that `privacy-gate-pr: failure` appears on its head commit, posted by the privacy-gate App;
+   - close that pull request without merging, delete its branch, and remove the canary line from the secret;
+   - on the next ordinary pull request, check that `privacy-gate-pr: success` appears, from the App;
+   - if a fork pull request comes in, check that it gets only `privacy-gate-fork`, never `privacy-gate-pr`.
+4. **Require the check in the ruleset for `main`.** Add the rule "Require status checks to pass", with the
    check `privacy-gate-pr` and its source set to the privacy-gate App (the ruleset's expected source, its
-   integration id), not "any source". Keep `ci`'s own checks as they are.
-4. **Check the first pull request after the merge.** The workflow cannot run before it is on main (`workflow_run`
-   only runs from the default branch):
-   - `privacy-gate-pr` appears on the head commit, posted by the App;
-   - a pull request that adds a deny-list word gets `privacy-gate-pr: failure`;
-   - a pull request from a fork gets only `privacy-gate-fork`, never `privacy-gate-pr`.
+   integration id), not "any source". GitHub offers the App as a source only after it has posted the status
+   once, which is why this step comes after step 3. Keep `ci`'s own checks as they are.
 
-Until steps 1 to 3 are done, the job runs the gate but posts nothing (it has no App token), and nothing is
-required. That is no weaker than before: privacy-gate-target never started at all.
+Before step 2, the token step of `privacy-gate-denylist` fails (no App secrets), so the run shows red and nothing
+is posted. Between steps 2 and 4 the status is posted but not required. That is no weaker than before:
+privacy-gate-target never started at all.
 
 ## What the required check closes
 
@@ -65,5 +72,5 @@ A fork pull request cannot get `privacy-gate-pr` on its own. To take one in, a m
 - The App's private key is in the `privacy-gate` environment, which only `main`'s workflows can use. Anyone who
   can push to `main`, or change the environment, can post as the App. This is the same trust as the deny list
   itself.
-- `workflow_run` does not run for a pull request whose `ci` run never starts. The required check (step 3) is
-  what turns that into a blocked merge. Without step 3, a missing status is silent.
+- `workflow_run` does not run for a pull request whose `ci` run never starts. The required check (step 4) is
+  what turns that into a blocked merge. Without step 4, a missing status is silent.
