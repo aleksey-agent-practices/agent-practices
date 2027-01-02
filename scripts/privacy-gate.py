@@ -58,6 +58,7 @@ an untrusted author can read (a pull request from a fork): file:line would let t
 Exit codes: 0 clean, 1 findings, 2 bad usage or no deny list.
 """
 import argparse
+import functools
 import os
 import re
 import stat
@@ -154,30 +155,60 @@ def fold(text):
     return "".join(chars), origin
 
 
-def is_sep(c):
-    """Used on both sides, after the fold: everything that is NOT a Unicode letter or digit (categories L* and N*)
-    is a separator and drops out of the skeleton. An allow-list of what is kept, so no class of dash, space,
-    invisible, filler, control, punctuation ("/", "\u00b7") or combining mark can split a name. The cost is a few
-    more hits on text such as "foo/bar" for the entry "foobar", which fail closed. Letters that act as punctuation
-    drop out too: every modifier letter (category Lm: the modifier apostrophes U+02BC and U+02BB, the Arabic
-    tatweel U+0640, primes, the Japanese prolonged sound mark), the click letters that look like "|", "||", "!"
-    and the saltillo that looks like an apostrophe, and the invisible Hangul fillers."""
-    if c in FILLERS or c in PUNCTUATION_LETTERS:
-        return True
+# The one character-class table of the gate. Both rules below (the skeleton's is_sep and the literal end's
+# invisible) are read from char_class, so they cannot drift apart. Its data: Python's unicodedata categories and
+# DEFAULT_IGNORABLE, Default_Ignorable_Code_Point from the Unicode Character Database 15.0.0 (the version of
+# Python 3.12's unicodedata; tests/data/ucd-15.0.0-separators.txt is the tests' own copy, and a test checks that
+# the two agree).
+UNICODE_VERSION = "15.0.0"
+DEFAULT_IGNORABLE = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180D),
+    (0x180E, 0x180E), (0x180F, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2065, 0x2065),
+    (0x2066, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0000), (0xE0001, 0xE0001), (0xE0002, 0xE001F),
+    (0xE0020, 0xE007F), (0xE0080, 0xE00FF), (0xE0100, 0xE01EF), (0xE01F0, 0xE0FFF))
+# Letters by category that are written as punctuation: the click letters (U+01C0 to U+01C3), the saltillo, the
+# Thai paiyannoi and the Lao ellipsis (abbreviation marks).
+PUNCTUATION_LETTERS = frozenset("\u01c0\u01c1\u01c2\u01c3\ua78b\ua78c\u0e2f\u0eaf")
+# Categories of characters that show nothing of their own, or are letters only in name: marks (Mn, Mc, Me),
+# modifier letters (Lm), controls (Cc), format characters (Cf), unassigned (Cn), private use (Co), surrogates (Cs).
+INVISIBLE_CATEGORIES = frozenset(("Mn", "Mc", "Me", "Lm", "Cc", "Cf", "Cn", "Co", "Cs"))
+
+
+def default_ignorable(c):
+    cp = ord(c)
+    return cp >= 0xAD and any(a <= cp <= b for a, b in DEFAULT_IGNORABLE)
+
+
+@functools.lru_cache(maxsize=None)
+def char_class(c):
+    """'keep' (a letter or digit that is part of a name), 'invisible' (drops out, and may also sit between an entry
+    and its literal end separator) or 'visible' (drops out: punctuation, symbols, spaces, letters used as
+    punctuation). Default_Ignorable comes first, so the Hangul fillers (letters by category) are invisible."""
+    if default_ignorable(c):
+        return "invisible"
+    if c in PUNCTUATION_LETTERS:
+        return "visible"
     cat = unicodedata.category(c)
-    return cat == "Lm" or not cat.startswith(("L", "N"))
+    if cat in INVISIBLE_CATEGORIES:
+        return "invisible"
+    return "keep" if cat.startswith(("L", "N")) else "visible"
 
 
-# Hangul fillers: letters by category, but invisible (Default_Ignorable_Code_Point), so they drop out too.
-FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
-# Letters by category that are written as punctuation: the click letters (U+01C0 to U+01C3) and the saltillo.
-PUNCTUATION_LETTERS = frozenset("\u01c0\u01c1\u01c2\u01c3\ua78b\ua78c")
+def is_sep(c):
+    """Used on both sides, after the fold: everything but a letter or digit drops out of the skeleton. An
+    allow-list of what is kept, so no class of dash, space, invisible, filler, control, punctuation ("/",
+    "\u00b7") or mark can split a name. The cost is a few more hits on text such as "foo/bar" for the entry
+    "foobar", which fail closed. Modifier letters (Lm) drop out too, real ones such as the Japanese prolonged sound
+    mark included: an entry containing one also matches the text without it (fail closed), and an entry left
+    with fewer than MIN_ENTRY characters is refused at setup (check_entries)."""
+    return char_class(c) != "keep"
 
 
 def invisible(c):
-    """A character that shows nothing of its own: a combining or enclosing mark, a format character or a filler.
-    It may sit between an entry and its literal end separator without hiding the match."""
-    return c in FILLERS or unicodedata.category(c) in ("Mn", "Me", "Cf")
+    """A character that may sit between an entry and its literal end separator without hiding the match: every
+    separator except visible punctuation, symbols and spaces, so "zz-" never reads as "zz_"."""
+    return char_class(c) == "invisible"
 
 
 def skeleton(folded):

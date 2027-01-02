@@ -437,70 +437,150 @@ class PlantedCases(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("1 binary scanned", r.stdout)
 
-    # Issue 17 (gaps left after the spelling PR). An independent oracle: code points that Unicode's PropList.txt
-    # lists as White_Space, Dash or Default_Ignorable_Code_Point, plus letters used as punctuation, written out
-    # here instead of taken from the gate's own is_sep, so a character the gate wrongly keeps is found.
-    KNOWN_SEPARATORS = (
-        [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
-        + list(range(0x2000, 0x200B))  # White_Space
-        + [0x2D, 0x58A, 0x5BE, 0x1400, 0x1806, 0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2053, 0x207B,
-           0x208B, 0x2212, 0x2E17, 0x2E1A, 0x2E3A, 0x2E3B, 0x2E40, 0x301C, 0x3030, 0x30A0, 0xFE31, 0xFE32, 0xFE58,
-           0xFE63, 0xFF0D, 0x10EAD]  # Dash
-        + [0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180E, 0x200B, 0x200C,
-           0x200D, 0x200E, 0x200F, 0x202A, 0x202E, 0x2060, 0x2064, 0x2066, 0x206F, 0x3164, 0xFE00, 0xFE0F, 0xFEFF,
-           0xFFA0, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0001, 0xE0020, 0xE007F, 0xE0100, 0xE01EF]  # Default_Ignorable
-        + [0x2BC, 0x2BB, 0x2B9, 0x2BA, 0x2C8, 0x2CC, 0x2D0, 0x640, 0x1C0, 0x1C1, 0x1C3, 0xA78B, 0xA78C]  # letters as punctuation
-        + [0x2F, 0xB7, 0x387, 0x5F3, 0x5F4, 0x2027, 0x16EB, 0x2E, 0x5F, 0x2C, 0x27, 0x2019, 0x60, 0xB4])
+    # Issue 17 (gaps left after the spelling PR). The inputs come from an oracle independent of the gate's code:
+    # tests/data/ucd-15.0.0-separators.txt (an extract of the Unicode Character Database 15.0.0: White_Space and
+    # Dash from PropList.txt, Default_Ignorable_Code_Point from DerivedCoreProperties.txt) and Python's own
+    # unicodedata categories. Never g.is_sep, g.invisible or g.fold: a character the gate wrongly keeps is found.
+    UCD = os.path.join(ROOT, "tests", "data", "ucd-15.0.0-separators.txt")
+    # Letters by category that are written as punctuation, listed here (the gate has its own copy).
+    PUNCTUATION_LETTERS = [0x1C0, 0x1C1, 0x1C2, 0x1C3, 0xA78B, 0xA78C, 0xE2F, 0xEAF]
+    # One character per category the literal end may skip, chosen by unicodedata.category below.
+    INVISIBLE_SAMPLES = {"Mn": 0x301, "Mc": 0x903, "Me": 0x20DD, "Lm": 0x2B9, "Cc": 0x07, "Cf": 0x200B,
+                         "Cn": 0x2065, "Co": 0xE000}
+    NAME = "Zorbix" + " Quell"
+
+    @classmethod
+    def ucd(cls, prop):
+        out = set()
+        with open(cls.UCD, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^([0-9A-F]+)(?:\.\.([0-9A-F]+))? ; (\w+)$", line.strip())
+                if m and m.group(3) == prop:
+                    out.update(range(int(m.group(1), 16), int(m.group(2) or m.group(1), 16) + 1))
+        return out
+
+    @staticmethod
+    def shows_a_letter(c):
+        # NFKC, casefolded (the standard library, not the gate's fold): a character that turns into a letter or
+        # digit is written as one ("\u2460" is "1"), so inserting it may rightly break a name.
+        import unicodedata
+        return any(x.isalnum() and unicodedata.category(x) != "Lm" for x in unicodedata.normalize("NFKC", c).casefold())
+
+    def test_the_gate_table_is_the_pinned_unicode_data(self):
+        import unicodedata
+        g = self.load_gate()
+        self.assertEqual(g.UNICODE_VERSION, "15.0.0")
+        self.assertEqual(unicodedata.unidata_version, g.UNICODE_VERSION)  # the categories come from this Python
+        with open(self.UCD, encoding="utf-8") as f:
+            self.assertIn("Unicode Character Database 15.0.0", f.readline())
+        gate_di = {cp for a, b in g.DEFAULT_IGNORABLE for cp in range(a, b + 1)}
+        self.assertEqual(gate_di, self.ucd("Default_Ignorable_Code_Point"))
+        self.assertEqual(sorted(ord(c) for c in g.PUNCTUATION_LETTERS), sorted(self.PUNCTUATION_LETTERS))
 
     def test_the_known_separators_never_split_a_name(self):
+        # Every code point of the three properties, not samples of their ranges.
         g = self.load_gate()
-        m = g.DenyMatcher(["Zorbix" + " Quell"])
-        missed = [hex(cp) for cp in self.KNOWN_SEPARATORS
+        m = g.DenyMatcher([self.NAME])
+        cps = self.ucd("White_Space") | self.ucd("Dash") | self.ucd("Default_Ignorable_Code_Point")
+        self.assertGreater(len(cps), 4000)
+        missed = [hex(cp) for cp in sorted(cps)
                   if not m.search("zorbix" + chr(cp) + "quell") or not m.search("a ZORBIX" + chr(cp) * 2 + "QUELL b")]
         self.assertEqual(missed, [])
 
     def test_no_astral_character_that_is_not_a_letter_or_digit_splits_a_name(self):
-        # The BMP sweep stopped at U+FFFF; this one covers every assigned code point above it.
+        # Chosen by unicodedata.category: every assigned code point above U+FFFF that is not a letter or digit (or
+        # is a modifier letter), unless it is written as a letter or digit. Unassigned ones: every 97th.
         import unicodedata
         g = self.load_gate()
-        m = g.DenyMatcher(["Zorbix" + " Quell"])
-        missed = []
+        m = g.DenyMatcher([self.NAME])
+        missed, checked = [], 0
         for cp in range(0x10000, 0x110000):
             c = chr(cp)
-            if unicodedata.category(c) == "Cn" or not all(g.is_sep(f) for f in g.fold(c)[0]):
+            cat = unicodedata.category(c)
+            if cat == "Cn" and cp % 97:
                 continue
+            if (cat.startswith(("L", "N")) and cat != "Lm") or self.shows_a_letter(c):
+                continue
+            checked += 1
             if not m.search("zorbix" + c + "quell"):
                 missed.append(hex(cp))
+        self.assertGreater(checked, 20000)
         self.assertEqual(missed[:10], [])
 
     def test_letters_used_as_punctuation_never_split_a_name(self):
+        import unicodedata
         g = self.load_gate()
-        m = g.DenyMatcher(["Zorbix" + " Quell"])
-        for cp in (0x640, 0x2BC, 0x2BB, 0x1C0, 0x1C1, 0x1C3, 0xA78C, 0x30FC):
+        m = g.DenyMatcher([self.NAME])
+        lm = [0x640, 0x2BC, 0x2BB, 0x2B9, 0x2C8, 0x2D0, 0x30FC]
+        self.assertEqual({unicodedata.category(chr(cp)) for cp in lm}, {"Lm"})
+        for cp in lm + self.PUNCTUATION_LETTERS:
             with self.subTest(cp=hex(cp)):
                 self.assertTrue(m.search("Zorbix" + chr(cp) + "Quell"))
         self.assertTrue(m.search("Zorbix\u0640\u0640\u0640" + "Quell"))
 
     def test_an_invisible_character_before_a_literal_end_does_not_hide_it(self):
+        import unicodedata
         g = self.load_gate()
         m = g.DenyMatcher(["zz" + "_"])
-        for c in ("\u034f", "\u200b", "\u200d", "\u0301", "\u3164", "\u034f\u200b"):
-            with self.subTest(c=ascii(c)):
-                self.assertTrue(m.search("id zz" + c + "_12345"))
-        self.assertFalse(m.search("id zz-12345"))  # a visible separator is not the literal "_"
-        self.assertFalse(m.search("id zz 12345"))
         lead = g.DenyMatcher(["_" + "vexorid"])
-        self.assertTrue(lead.search("x_\u200bvexor" + "id"))
-        self.assertFalse(lead.search("x-vexor" + "id"))
+        both = g.DenyMatcher(["zz" + "__"])
+        samples = dict(self.INVISIBLE_SAMPLES, DI_Cn=0xE0002, plain_Cn=0x378, filler=0x3164)
+        for name, cp in samples.items():
+            c = chr(cp)
+            if name in self.INVISIBLE_SAMPLES:
+                self.assertEqual(unicodedata.category(c), name)
+                self.assertFalse(self.shows_a_letter(c), name)
+            with self.subTest(cls=name):
+                self.assertTrue(m.search("id zz" + c + "_12345"))
+                self.assertTrue(m.search("zz" + c + c + "_"))  # at the end of the text
+                self.assertTrue(lead.search("_" + c + "vexor" + "id"))  # at the start of the text
+                self.assertTrue(lead.search("x_" + c + "vexor" + "id"))
+                self.assertTrue(both.search("zz" + c + "_" + c + "_ x"))
+                # the literal end is still required: a visible character, a letter or nothing never stands in for it
+                self.assertFalse(m.search("id zz" + c + "-12345"))
+                self.assertFalse(m.search("id zz" + c + "!_12345"))
+                self.assertFalse(m.search("id zz" + c + "q_12345"))
+                self.assertFalse(m.search("id zz" + c))
+                self.assertFalse(lead.search("x-" + c + "vexor" + "id"))
+                self.assertFalse(both.search("zz" + c + "_-_ x"))
+        for text in ("id zz-12345", "id zz 12345", "id zz.12345", "id zz\u00a0_12345", "id zz\u2010_12345"):
+            with self.subTest(text=ascii(text)):
+                self.assertFalse(m.search(text))
+
+    def test_neighbouring_letters_still_block_a_match(self):
+        g = self.load_gate()
+        m = g.DenyMatcher([self.NAME])
+        for text in ("zorbixa quell", "zorbix quella", "xzorbix quell", "zorbix q uell x"):
+            with self.subTest(text=text):
+                self.assertEqual(m.search(text), text == "zorbix q uell x")  # inner separators never count
+
+    def test_an_entry_of_mostly_modifier_letters_is_refused_not_widened(self):
+        # All of Lm drops out, the prolonged sound mark U+30FC included. An entry that keeps fewer than MIN_ENTRY
+        # characters is a setup error (exit 2), never a one-letter skeleton that matches everything.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("plain text\n")
+            for entry in ("a\u30fc\u30fcb", "x\u02b9y"):
+                with self.subTest(entry=ascii(entry)):
+                    r = gate(path, cwd=d, denylist_value=entry)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("too short", r.stderr)
+        g = self.load_gate()
+        kana = "\u30c6\u30fc\u30d6\u30eb"  # a word with the prolonged sound mark inside
+        m = g.DenyMatcher([kana])
+        self.assertTrue(m.search("x " + kana + " y"))
+        self.assertTrue(m.search("x \u30c6\u30d6\u30eb y"))  # the mark dropped: more hits, never fewer
+        self.assertFalse(m.search("x \u30c6\u30d6 y"))
 
     def test_rows_only_the_skeleton_can_catch(self):
-        # Round 6: the mark-boundary, staged dotted I and wildcard rows were answered by the literal matcher
-        # first. Each spelling here has a separator the literal matcher does not know, so only the skeleton can
-        # find it; the literal matcher is checked to miss each one.
+        # Hardening, not new coverage: PR 16 already caught these rows, through the literal matcher first. Each
+        # spelling here has a separator the literal matcher does not know, so only the skeleton can find it; the
+        # literal matcher is checked to miss each one.
         g = self.load_gate()
         cases = [("morg" + "dahl", "\u0323\u0302morg\u2010dahl"), ("morg" + "dahl", "morg\u00a0dahl\u0302\u0323 x"),
                  ("Kili" + "mor", "K\u0130L\u0130\u200bMOR"), ("*" + "vexor", "myvex\u2212or"),
-                 ("vexor" + "*", "vex_orClient"), ("Zorbix" + " Quell", "zorbix/quell")]
+                 ("vexor" + "*", "vex_orClient"), (self.NAME, "zorbix/quell")]
         for entry, text in cases:
             with self.subTest(entry=entry, text=ascii(text)):
                 self.assertIsNone(g.literal_regex([entry]).search(text))
