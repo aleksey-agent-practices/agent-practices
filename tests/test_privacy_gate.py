@@ -437,10 +437,12 @@ class PlantedCases(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("1 binary scanned", r.stdout)
 
-    # Issue 17 (gaps left after the spelling PR). The inputs come from an oracle independent of the gate's code:
-    # tests/data/ucd-16.0.0-classes.txt, the tests' own extract of the Unicode Character Database 16.0.0 (general
-    # category runs from UnicodeData.txt; White_Space and Dash from PropList.txt; Default_Ignorable_Code_Point from
-    # DerivedCoreProperties.txt). Never g.is_sep, g.invisible, g.char_class or g.fold to choose an input.
+    # Issue 17 (gaps left after the spelling PR). The inputs come from tests/data/ucd-16.0.0-classes.txt, an extract
+    # of the Unicode Character Database 16.0.0 (general category runs from UnicodeData.txt; White_Space and Dash
+    # from PropList.txt; Default_Ignorable_Code_Point from DerivedCoreProperties.txt). The generator writes it and
+    # the gate's table from the same parse, so the extract is itself checked against an oracle the generator never
+    # reads (the running Python's unicodedata, and Unicode's own property totals), and CI regenerates both from the
+    # pinned files. Never g.is_sep, g.invisible, g.char_class or g.fold to choose an input.
     UCD = os.path.join(ROOT, "tests", "data", "ucd-16.0.0-classes.txt")
     # Letters by category that are written as punctuation, listed here (the generator has its own copy).
     PUNCTUATION_LETTERS = [0x1C0, 0x1C1, 0x1C2, 0x1C3, 0xA78B, 0xA78C, 0xE2F, 0xEAF]
@@ -454,9 +456,10 @@ class PlantedCases(unittest.TestCase):
     @classmethod
     def ucd_data(cls):
         """(category of every code point, {property: set of code points}) from the extract. A row that is neither a
-        comment nor a well-formed range row fails the test run: no row is skipped silently."""
+        comment nor a well-formed range row fails the test run: no row is skipped silently. Category rows must
+        cover U+0000 to U+10FFFF in order with no gap or overlap; property rows must be in order with no overlap."""
         if cls._ucd_cache is None:
-            cats, props = [None] * 0x110000, {}
+            cats, props, next_gc, prop_end = [None] * 0x110000, {}, 0, {}
             with open(cls.UCD, encoding="utf-8") as f:
                 for n, line in enumerate(f, 1):
                     if line.startswith("#"):
@@ -465,9 +468,17 @@ class PlantedCases(unittest.TestCase):
                     if not m:
                         raise AssertionError("%s:%d: malformed row" % (cls.UCD, n))
                     a, b = int(m.group(1), 16), int(m.group(2), 16)
+                    if b < a or b > 0x10FFFF:
+                        raise AssertionError("%s:%d: reversed or out-of-range row" % (cls.UCD, n))
                     if m.group(3) == "gc":
+                        if a != next_gc:
+                            raise AssertionError("%s:%d: category rows leave a gap or overlap" % (cls.UCD, n))
                         cats[a:b + 1] = [m.group(4)] * (b + 1 - a)
+                        next_gc = b + 1
                     else:
+                        if a <= prop_end.get(m.group(4), -1):
+                            raise AssertionError("%s:%d: property rows overlap or are out of order" % (cls.UCD, n))
+                        prop_end[m.group(4)] = b
                         props.setdefault(m.group(4), set()).update(range(a, b + 1))
             if None in cats:
                 raise AssertionError("the extract leaves code point U+%04X without a category" % cats.index(None))
@@ -510,14 +521,48 @@ class PlantedCases(unittest.TestCase):
             self.assertIn("Unicode Character Database 16.0.0", f.readline())
         with tempfile.TemporaryDirectory() as d:
             bad = os.path.join(d, "bad.txt")
-            with open(bad, "w", encoding="utf-8") as f:
-                f.write("0000..10FFFF ; gc ; Cn\n0041 ; gc ; Lu\n")
-            old, self.__class__.UCD, self.__class__._ucd_cache = self.UCD, bad, None
-            try:
-                with self.assertRaises(AssertionError):
-                    self.ucd_data()
-            finally:
-                self.__class__.UCD, self.__class__._ucd_cache = old, None
+            old = self.UCD
+            for text in ("0000..10FFFF ; gc ; Cn\n0041 ; gc ; Lu\n",  # a malformed row
+                         "0000..0040 ; gc ; Cc\n0041..10FFFF ; gc ; Lu\n0041..0040 ; prop ; Dash\n",  # reversed
+                         "0000..0040 ; gc ; Cc\n0042..10FFFF ; gc ; Lu\n",  # a gap
+                         "0000..0041 ; gc ; Cc\n0041..10FFFF ; gc ; Lu\n",  # an overlap
+                         "0000..0040 ; gc ; Cc\n",  # code points without a category
+                         "0000..10FFFF ; gc ; Cn\n0030..0039 ; prop ; Dash\n0035..0040 ; prop ; Dash\n"):
+                with self.subTest(text=text):
+                    with open(bad, "w", encoding="utf-8") as f:
+                        f.write(text)
+                    self.__class__.UCD, self.__class__._ucd_cache = bad, None
+                    try:
+                        with self.assertRaises(AssertionError):
+                            self.ucd_data()
+                    finally:
+                        self.__class__.UCD, self.__class__._ucd_cache = old, None
+
+    # Python's own Unicode data is the oracle the generator did not write. Between the running Python's version and
+    # 16.0.0 only these characters changed category (U+1171E AHOM CONSONANT SIGN MEDIAL RA, Mn to Mc in 16.0.0), and
+    # exactly this many were assigned (627 in 15.1.0 and 5185 in 16.0.0).
+    UNICODE_CHANGES = {"15.0.0": ({0x1171E: ("Mn", "Mc")}, 627 + 5185), "16.0.0": ({}, 0)}
+
+    def test_the_extract_matches_pythons_own_unicode_data(self):
+        """Every code point's category in the extract against the running Python's unicodedata, which the generator
+        never reads, so a wrong First/Last range, an off-by-one or a dropped row in the generator fails here. White
+        Space is checked against str.isspace (which also counts U+001C to U+001F, bidi class B and S), and the
+        three property sizes are the totals in Unicode's own file headers."""
+        import unicodedata
+        self.assertIn(unicodedata.unidata_version, self.UNICODE_CHANGES,
+                      "a Python with other Unicode data: add its changes up to 16.0.0 here")
+        changes, added = self.UNICODE_CHANGES[unicodedata.unidata_version]
+        wrong, new = [], 0
+        for cp in range(0x110000):
+            ours, py = self.cat(cp), unicodedata.category(chr(cp))
+            if py == "Cn" and ours != "Cn":
+                new += 1
+            elif (py, ours) != changes.get(cp, (ours, ours)):
+                wrong.append((hex(cp), py, ours))
+        self.assertEqual(wrong, [])
+        self.assertEqual(new, added)
+        self.assertEqual({cp for cp in range(0x110000) if chr(cp).isspace()},
+                         self.ucd("White_Space") | set(range(0x1C, 0x20)))
 
     def test_the_class_table_is_the_vendored_unicode_data(self):
         """Every code point, by class, against the tests' own rule on the extract. The gate reads only its table
@@ -648,9 +693,10 @@ class PlantedCases(unittest.TestCase):
                 with self.subTest(matches=ascii(entry)):
                     r = gate(os.path.join(d, "hit.md"), cwd=d, denylist_value=entry)
                     self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            for entry in ("ab", "a\u0301b", "\u30fc\u30fc", "a-b", "__"):
-                for args in ([clean], ["--staged"], ["--commits", "HEAD~1..HEAD"]):
-                    with self.subTest(refused=ascii(entry), args=args[0]):
+            # Under 3 counted characters, and 3 or more with no letter or digit ("---", three modifier letters).
+            for entry in ("ab", "a\u0301b", "\u30fc\u30fc", "a-b", "__", "---", "\u02b9\u02b9\u02b9", "_\u02b9_"):
+                for args in ([], [clean], ["--staged"], ["--commits", "HEAD~1..HEAD"]):  # [] is the tracked tree
+                    with self.subTest(refused=ascii(entry), args=(args or ["tree"])[0]):
                         r = gate(*args, cwd=d, denylist_value=entry)
                         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                         self.assertIn("too short", r.stderr)
@@ -660,6 +706,19 @@ class PlantedCases(unittest.TestCase):
         m = g.DenyMatcher([kana])
         self.assertTrue(m.search("x \u30e6\u30b6\u30fc y"))  # the inner mark dropped: more hits, never fewer
         self.assertFalse(m.search("x \u30e6\u30b6 y"))  # a trailing one is a literal end, like the "_" of "zz_"
+        # A modifier letter is invisible, but as a literal end it is matched, never skipped: at the start and the end.
+        self.assertEqual(g.Entry("\u02b9abc").lead, "\u02b9")
+        lead = g.DenyMatcher(["\u02b9abc"])
+        self.assertTrue(lead.search("x \u02b9abc y"))
+        self.assertTrue(lead.search("x \u02b9\u200babc y"))
+        self.assertFalse(lead.search("x abc y"))
+        tail = g.DenyMatcher(["abc\u02b9"])
+        self.assertTrue(tail.search("x abc\u02b9 y"))
+        self.assertTrue(tail.search("x abc\u200b\u02b9 y"))
+        self.assertFalse(tail.search("x abc y"))
+        # The floor is 3 counted characters, so an entry of 2 letters and a modifier letter is accepted and its
+        # skeleton is 2 letters: it matches the plain pair too (more hits, never fewer).
+        self.assertTrue(g.DenyMatcher(["a\u02b9b"]).search("x ab y"))
 
     def test_rows_only_the_skeleton_can_catch(self):
         # Hardening, not new coverage: PR 16 already caught these rows, through the literal matcher first. Each
@@ -980,9 +1039,14 @@ class PlantedCases(unittest.TestCase):
             path = os.path.join(d, "a.md")
             with open(path, "w") as f:
                 f.write("https://github.com/x/y and api.github.com, prod.example.com, README.md install.sh "
-                        "card.mjs settings.json e.at(1) ~/.claude/CLAUDE.md version 1.2.3\n")
+                        "card.mjs settings.json e.at(1) ~/.claude/CLAUDE.md version 1.2.3 https://www.unicode.org/Public/\n")
             r = gate(path, cwd=d)
             self.assertEqual(r.returncode, 0, r.stdout)
+            with open(path, "w") as f:
+                f.write("unicode.org.evil" + ".net and my" + "unicode.org\n")  # only the host itself and its subdomains
+            r = gate(path, cwd=d)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.count(": host ("), 2, r.stdout)
 
     def test_commit_messages(self):
         with tempfile.TemporaryDirectory() as d:

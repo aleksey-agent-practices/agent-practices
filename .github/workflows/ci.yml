@@ -77,6 +77,17 @@ jobs:
           node-version: "20"
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
+      - name: Unicode class table regenerates from the pinned Unicode 16.0.0 files
+        run: |
+          # The generator refuses any file whose SHA-256 is not the pinned one, so a changed download fails here.
+          # A hand edit of the gate's table or of the tests' extract shows up as a diff.
+          ucd="$RUNNER_TEMP/ucd"
+          mkdir -p "$ucd"
+          for f in UnicodeData.txt PropList.txt DerivedCoreProperties.txt; do
+            curl -fsSL --retry 3 -o "$ucd/$f" "https://www.unicode.org/Public/16.0.0/ucd/$f"
+          done
+          python3 -I scripts/gen-unicode-classes.py "$ucd"
+          git diff --exit-code -- scripts/privacy-gate.py tests/data/ucd-16.0.0-classes.txt
       - name: Practice claims
         run: python3 -I scripts/practice-claims.py --docs
       - name: Corrections ledger rows point at real checks

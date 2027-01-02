@@ -67,7 +67,8 @@ import subprocess
 import sys
 import unicodedata
 
-ALLOWED_HOSTS = ("example.com", "example.org", "example.net", "github.com")
+# Public hosts the repo may name. unicode.org: CI downloads the pinned Unicode data from it (ci.yml, tests job).
+ALLOWED_HOSTS = ("example.com", "example.org", "example.net", "github.com", "unicode.org")
 
 SECRETS = [
     ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})")),
@@ -122,7 +123,11 @@ def load_denylist(args, root):
     return clean, sources
 
 
-MIN_ENTRY = 3  # characters in an entry's skeleton, its modifier letters and its literal end separators; one a letter or digit
+# Characters in an entry's skeleton, its modifier letters and its literal end separators; one a letter or digit. A
+# modifier letter counts but is not matched (a katakana long-vowel mark drops out of the skeleton), so the
+# shortest skeleton is 2 letters: an entry of 2 letters and a modifier letter matches the plain pair too. More
+# hits, never fewer.
+MIN_ENTRY = 3
 ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
 
