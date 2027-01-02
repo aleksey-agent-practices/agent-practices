@@ -37,7 +37,9 @@ poster satisfies it.
    - make a random string, for example `canary-` followed by `openssl rand -hex 8`, and add it as one more
      line of `PRIVACY_DENYLIST`;
    - open a pull request from a branch in this repository that adds only that string to a scratch file;
-   - check that `privacy-gate-pr: failure` appears on its head commit, posted by the privacy-gate App;
+   - check that `privacy-gate-pr: failure` appears on its head commit, posted by the privacy-gate App, and that
+     the job log of the gate step says `privacy-gate: 1 deny-list hit(s); locations hidden.` A failure without
+     that line means the gate did not run (no secret, a failed fetch), not that it caught the canary;
    - close that pull request without merging, delete its branch, and remove the canary line from the secret;
    - on the next ordinary pull request, check that `privacy-gate-pr: success` appears, from the App;
    - if a fork pull request comes in, check that it gets only `privacy-gate-fork`, never `privacy-gate-pr`.

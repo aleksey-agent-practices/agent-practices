@@ -587,6 +587,104 @@ exit "$FAKE_RC"
                     self.assertFalse(os.path.exists(calls))
 
 
+# .github/workflows/privacy-gate-pr.yml as GitHub reads it (PyYAML; `on` loads as True), pinned whole: any added
+# step, input, env value, secret reference or trigger is a diff here. Change it only together with the workflow,
+# in a reviewed pull request; the property tests in ForkCheck say why each value is what it is.
+PGPR_DENYLIST_JOB = {'if': "github.event.workflow_run.event == 'pull_request' && "
+                           'github.event.workflow_run.head_repository.full_name == github.repository',
+                     'runs-on': 'ubuntu-latest',
+                     'environment': 'privacy-gate',
+                     'permissions': {'contents': 'read'},
+                     'concurrency': {'group': 'privacy-gate-denylist-${{ github.event.workflow_run.head_sha }}',
+                                     'cancel-in-progress': False},
+                     'steps': [{'name': 'Check out the trusted gate (main only)',
+                                'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+                                'with': {'ref': '${{ github.sha }}',
+                                         'fetch-depth': 0,
+                                         'persist-credentials': False}},
+                               {'name': 'Fetch the change as git objects (no checkout)',
+                                'env': {'MAIN_SHA': '${{ github.sha }}',
+                                        'HEAD_SHA': '${{ github.event.workflow_run.head_sha }}'},
+                                'run': 'printf \'%s\' "$HEAD_SHA" | grep -qE \'^[0-9a-f]{40}$\'\n'
+                                       'git fetch -q --no-tags origin "$HEAD_SHA"\n'
+                                       'git cat-file -e "$HEAD_SHA^{commit}"\n'
+                                       'test "$(git rev-parse HEAD)" = "$MAIN_SHA"\n'
+                                       'test -z "$(git status --porcelain)"\n'},
+                               {'name': 'Privacy gate with the deny list',
+                                'id': 'gate',
+                                'env': {'PRIVACY_DENYLIST': '${{ secrets.PRIVACY_DENYLIST }}',
+                                        'MAIN_SHA': '${{ github.sha }}',
+                                        'HEAD_SHA': '${{ github.event.workflow_run.head_sha }}'},
+                                'run': 'python3 -I scripts/privacy-gate.py --hide-denylist-locations --commits '
+                                       '"$MAIN_SHA..$HEAD_SHA"'},
+                               {'name': 'Token of the privacy-gate App (commit statuses only)',
+                                'id': 'status_token',
+                                'if': 'always()',
+                                'uses': 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e',
+                                'with': {'client-id': '${{ secrets.PRIVACY_GATE_APP_CLIENT_ID }}',
+                                         'private-key': '${{ secrets.PRIVACY_GATE_APP_KEY }}',
+                                         'permission-statuses': 'write'}},
+                               {'name': "Post the result on the pull request's head commit",
+                                'if': "always() && steps.status_token.outcome == 'success'",
+                                'env': {'GH_TOKEN': '${{ steps.status_token.outputs.token }}',
+                                        'REPO': '${{ github.repository }}',
+                                        'HEAD_SHA': '${{ github.event.workflow_run.head_sha }}',
+                                        'OUTCOME': '${{ steps.gate.outcome }}',
+                                        'RUN_URL': '${{ github.server_url }}/${{ github.repository '
+                                                   '}}/actions/runs/${{ github.run_id }}'},
+                                'run': 'printf \'%s\' "$HEAD_SHA" | grep -qE \'^[0-9a-f]{40}$\'\n'
+                                       'state=failure; desc="deny list: findings or the gate did not run"\n'
+                                       'if [ "$OUTCOME" = "success" ]; then state=success; desc="deny list: '
+                                       'clean"; fi\n'
+                                       'gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" -f state="$state" -f '
+                                       'context=privacy-gate-pr \\\n'
+                                       '  -f description="$desc" -f target_url="$RUN_URL" > /dev/null\n'}]}
+PGPR_FORK_JOB = {'if': "github.event.workflow_run.event == 'pull_request' && "
+                       'github.event.workflow_run.head_repository.full_name != github.repository',
+                 'runs-on': 'ubuntu-latest',
+                 'permissions': {'contents': 'read', 'statuses': 'write'},
+                 'concurrency': {'group': 'privacy-gate-fork-${{ github.event.workflow_run.head_sha }}',
+                                 'cancel-in-progress': False},
+                 'steps': [{'name': 'Check out the trusted gate (main only)',
+                            'uses': 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
+                            'with': {'ref': '${{ github.sha }}', 'fetch-depth': 0, 'persist-credentials': False}},
+                           {'name': 'Fetch the change as git objects (no checkout)',
+                            'env': {'MAIN_SHA': '${{ github.sha }}',
+                                    'HEAD_SHA': '${{ github.event.workflow_run.head_sha }}'},
+                            'run': 'printf \'%s\' "$HEAD_SHA" | grep -qE \'^[0-9a-f]{40}$\'\n'
+                                   'git fetch -q --no-tags origin "$HEAD_SHA"\n'
+                                   'git cat-file -e "$HEAD_SHA^{commit}"\n'
+                                   'test "$(git rev-parse HEAD)" = "$MAIN_SHA"\n'
+                                   'test -z "$(git status --porcelain)"\n'},
+                           {'name': 'Privacy gate, built-in rules (no deny list on forks)',
+                            'id': 'gate',
+                            'env': {'MAIN_SHA': '${{ github.sha }}',
+                                    'HEAD_SHA': '${{ github.event.workflow_run.head_sha }}'},
+                            'run': 'python3 -I scripts/privacy-gate.py --no-denylist --commits '
+                                   '"$MAIN_SHA..$HEAD_SHA"'},
+                           {'name': "Post the result on the pull request's head commit",
+                            'if': 'always()',
+                            'env': {'GH_TOKEN': '${{ github.token }}',
+                                    'REPO': '${{ github.repository }}',
+                                    'HEAD_SHA': '${{ github.event.workflow_run.head_sha }}',
+                                    'OUTCOME': '${{ steps.gate.outcome }}',
+                                    'RUN_URL': '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ '
+                                               'github.run_id }}'},
+                            'run': 'printf \'%s\' "$HEAD_SHA" | grep -qE \'^[0-9a-f]{40}$\'\n'
+                                   'state=failure; desc="fork: built-in rules failed or did not run"\n'
+                                   'if [ "$OUTCOME" = "success" ]; then state=success; desc="fork: built-in rules '
+                                   'only, not the deny list"; fi\n'
+                                   'gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" -f state="$state" -f '
+                                   'context=privacy-gate-fork \\\n'
+                                   '  -f description="$desc" -f target_url="$RUN_URL" > /dev/null\n'}]}
+PRIVACY_GATE_PR_YML = {
+    "name": 'privacy-gate-pr',
+    True: {'workflow_run': {'workflows': ['ci'], 'types': ['completed']}},  # `on:`
+    "permissions": {'contents': 'read'},
+    "jobs": {"privacy-gate-denylist": PGPR_DENYLIST_JOB, "privacy-gate-fork": PGPR_FORK_JOB},
+}
+
+
 class ForkCheck(unittest.TestCase):
     """scripts/check-fork-pr.sh runs main's gate over a fork's commits; nothing from the fork is executed."""
 
@@ -697,6 +795,20 @@ class ForkCheck(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         return posts[0]
 
+    def test_the_whole_workflow_is_exactly_as_reviewed(self):
+        """The guard for privacy-gate-pr.yml: the loaded file equals PRIVACY_GATE_PR_YML, job by job. A new step
+        (git apply, cherry-pick, `git show ... | python3`), input, env value, secret reference or trigger fails
+        here by construction, whether or not a property test below names it."""
+        doc, deny, fork = self._pr_jobs()
+        self.assertEqual(deny, PGPR_DENYLIST_JOB)
+        self.assertEqual(fork, PGPR_FORK_JOB)
+        self.assertEqual(doc, PRIVACY_GATE_PR_YML)
+
+    def test_the_trigger_is_a_completed_ci_run(self):
+        doc = self._pr_jobs()[0]
+        self.assertEqual(doc[True], {"workflow_run": {"workflows": ["ci"], "types": ["completed"]}})
+        self.assertEqual(set(doc), {"name", True, "permissions", "jobs"})
+
     def test_each_job_posts_its_own_context(self):
         _, deny, fork = self._pr_jobs()
         contexts = {name: re.findall(r"-f context=(\S+)", self._post_step(job)["run"])
@@ -730,7 +842,7 @@ class ForkCheck(unittest.TestCase):
         self.assertEqual(deny["permissions"], {"contents": "read"})
         self.assertEqual(fork["permissions"], {"contents": "read", "statuses": "write"})
         self.assertEqual(self._post_step(fork)["env"]["GH_TOKEN"], "${{ github.token }}")
-        self.assertEqual(self._pr_jobs()[0]["permissions"], {"contents": "read"})
+        self.assertEqual(self._pr_jobs()[0]["permissions"], {"contents": "read"})  # the workflow default
 
     def test_the_status_is_a_failure_unless_the_gate_step_succeeded(self):
         for job in self._pr_jobs()[1:]:
@@ -786,13 +898,24 @@ class ForkCheck(unittest.TestCase):
         """Which step reads which secret, as a set: nothing outside those steps (job keys, other steps, the
         workflow's top level) mentions a secret."""
         doc, deny, fork = self._pr_jobs()
+        # Any string that names `secret` in any spelling (secrets['X'], toJSON(secrets), a lower-case name) must be
+        # exactly one whole `${{ secrets.NAME }}` value, or the test fails.
+        whole = re.compile(r"\$\{\{ secrets\.([A-Z][A-Z0-9_]*) \}\}")
+        def names(value, where):
+            found = []
+            for text in _strings(value):
+                if "secret" in text.lower():
+                    m = whole.fullmatch(text)
+                    self.assertIsNotNone(m, "%s: %r" % (where, text))
+                    found.append(m.group(1))
+            return found
         readers = {}
         for job_name, job in doc["jobs"].items():
-            self.assertNotIn("secrets.", json.dumps({k: v for k, v in job.items() if k != "steps"}), job_name)
+            self.assertEqual(names({k: v for k, v in job.items() if k != "steps"}, job_name), [], job_name)
             for step in job["steps"]:
-                for name in re.findall(r"secrets\.([A-Z_]+)", json.dumps(step)):
+                for name in names(step, step["name"]):
                     readers.setdefault(name, set()).add((job_name, step["name"]))
-        self.assertNotIn("secrets.", json.dumps({k: v for k, v in doc.items() if k != "jobs"}))
+        self.assertEqual(names({k: v for k, v in doc.items() if k != "jobs"}, "top level"), [])
         token = ("privacy-gate-denylist", "Token of the privacy-gate App (commit statuses only)")
         self.assertEqual(readers, {
             "PRIVACY_DENYLIST": {("privacy-gate-denylist", "Privacy gate with the deny list")},
@@ -807,7 +930,7 @@ class ForkCheck(unittest.TestCase):
         self.assertNotIn("--no-denylist", json.dumps(deny))
         self.assertEqual(gate(deny)["env"]["PRIVACY_DENYLIST"], "${{ secrets.PRIVACY_DENYLIST }}")
         self.assertIn("--no-denylist", gate(fork)["run"])
-        self.assertNotIn("secrets.", json.dumps(fork))
+        self.assertNotIn("secret", json.dumps(fork).lower())
 
     def test_the_head_is_fetched_as_objects_and_never_checked_out(self):
         for job in self._pr_jobs()[1:]:
@@ -1219,6 +1342,25 @@ class OptionalDenylistOnlyOnPullRequests(unittest.TestCase):
             r = gate("--no-denylist", self.clean_file(d), denylist_value=None, cwd=d,
                      ci={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_run"})
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_a_workflow_run_refuses_both_flags_and_an_empty_deny_list(self):
+        # The fork job may pass --no-denylist only; with --allow-missing-denylist next to it the gate still refuses.
+        # The deny-list job with the secret unset, empty or blank fails, so its status is a failure.
+        with tempfile.TemporaryDirectory() as d:
+            path = self.clean_file(d)
+            ev = os.path.join(d, "event.json")
+            with open(ev, "w") as f:
+                f.write('{"workflow_run": {"event": "pull_request"}}')
+            ci = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": ev}
+            for flags in (["--no-denylist", "--allow-missing-denylist"], ["--allow-missing-denylist", "--no-denylist"]):
+                with self.subTest(flags=flags):
+                    r = gate(*flags, path, denylist_value=None, cwd=d, ci=ci)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            for value in (None, "", "\n", "  \n\t\n"):
+                with self.subTest(denylist=value):
+                    r = gate("--hide-denylist-locations", path, denylist_value=value, cwd=d, ci=ci)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("no deny list", r.stdout + r.stderr)
 
     def test_abbreviations_are_refused_everywhere(self):
         with tempfile.TemporaryDirectory() as d:
