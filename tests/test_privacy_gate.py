@@ -438,72 +438,120 @@ class PlantedCases(unittest.TestCase):
             self.assertIn("1 binary scanned", r.stdout)
 
     # Issue 17 (gaps left after the spelling PR). The inputs come from an oracle independent of the gate's code:
-    # tests/data/ucd-15.0.0-separators.txt (an extract of the Unicode Character Database 15.0.0: White_Space and
-    # Dash from PropList.txt, Default_Ignorable_Code_Point from DerivedCoreProperties.txt) and Python's own
-    # unicodedata categories. Never g.is_sep, g.invisible or g.fold: a character the gate wrongly keeps is found.
-    UCD = os.path.join(ROOT, "tests", "data", "ucd-15.0.0-separators.txt")
-    # Letters by category that are written as punctuation, listed here (the gate has its own copy).
+    # tests/data/ucd-16.0.0-classes.txt, the tests' own extract of the Unicode Character Database 16.0.0 (general
+    # category runs from UnicodeData.txt; White_Space and Dash from PropList.txt; Default_Ignorable_Code_Point from
+    # DerivedCoreProperties.txt). Never g.is_sep, g.invisible, g.char_class or g.fold to choose an input.
+    UCD = os.path.join(ROOT, "tests", "data", "ucd-16.0.0-classes.txt")
+    # Letters by category that are written as punctuation, listed here (the generator has its own copy).
     PUNCTUATION_LETTERS = [0x1C0, 0x1C1, 0x1C2, 0x1C3, 0xA78B, 0xA78C, 0xE2F, 0xEAF]
-    # One character per category the literal end may skip, chosen by unicodedata.category below.
-    INVISIBLE_SAMPLES = {"Mn": 0x301, "Mc": 0x903, "Me": 0x20DD, "Lm": 0x2B9, "Cc": 0x07, "Cf": 0x200B,
-                         "Cn": 0x2065, "Co": 0xE000}
+    # One character per category the literal end may skip. Each is checked against the extract below, and none is
+    # Default_Ignorable, so removing its category from the table is seen here and not hidden by that property.
+    INVISIBLE_SAMPLES = {"Mn": 0x301, "Mc": 0x903, "Me": 0x20DD, "Lm": 0x2B9, "Cc": 0x07, "Cf": 0x600,
+                         "Cn": 0x378, "Co": 0xE000, "Cs": 0xD800}
     NAME = "Zorbix" + " Quell"
+    _ucd_cache = None
+
+    @classmethod
+    def ucd_data(cls):
+        """(category of every code point, {property: set of code points}) from the extract. A row that is neither a
+        comment nor a well-formed range row fails the test run: no row is skipped silently."""
+        if cls._ucd_cache is None:
+            cats, props = [None] * 0x110000, {}
+            with open(cls.UCD, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    if line.startswith("#"):
+                        continue
+                    m = re.fullmatch(r"([0-9A-F]{4,6})\.\.([0-9A-F]{4,6}) ; (gc|prop) ; ([A-Za-z_]+)\n", line)
+                    if not m:
+                        raise AssertionError("%s:%d: malformed row" % (cls.UCD, n))
+                    a, b = int(m.group(1), 16), int(m.group(2), 16)
+                    if m.group(3) == "gc":
+                        cats[a:b + 1] = [m.group(4)] * (b + 1 - a)
+                    else:
+                        props.setdefault(m.group(4), set()).update(range(a, b + 1))
+            if None in cats:
+                raise AssertionError("the extract leaves code point U+%04X without a category" % cats.index(None))
+            cls._ucd_cache = cats, props
+        return cls._ucd_cache
 
     @classmethod
     def ucd(cls, prop):
-        out = set()
-        with open(cls.UCD, encoding="utf-8") as f:
-            for line in f:
-                m = re.match(r"^([0-9A-F]+)(?:\.\.([0-9A-F]+))? ; (\w+)$", line.strip())
-                if m and m.group(3) == prop:
-                    out.update(range(int(m.group(1), 16), int(m.group(2) or m.group(1), 16) + 1))
-        return out
+        return cls.ucd_data()[1][prop]
+
+    @classmethod
+    def cat(cls, cp):
+        return cls.ucd_data()[0][cp]
 
     @staticmethod
     def shows_a_letter(c):
         # NFKC, casefolded (the standard library, not the gate's fold): a character that turns into a letter or
         # digit is written as one ("\u2460" is "1"), so inserting it may rightly break a name.
         import unicodedata
-        return any(x.isalnum() and unicodedata.category(x) != "Lm" for x in unicodedata.normalize("NFKC", c).casefold())
+        return any(x.isalnum() and unicodedata.category(x) != "Lm"
+                   for x in unicodedata.normalize("NFKC", c).casefold())
 
-    def test_the_gate_table_is_the_pinned_unicode_data(self):
-        import unicodedata
-        g = self.load_gate()
-        self.assertEqual(g.UNICODE_VERSION, "15.0.0")
-        # The categories come from the running Python. Its Unicode version must be one whose Default_Ignorable,
-        # White_Space and Dash were compared with this table: 16.0.0 has the same Default_Ignorable and White_Space
-        # and adds one Dash (U+10D6E, unassigned in 15.0.0, so it drops out either way). Any other version fails
-        # here until someone compares it.
-        self.assertIn(unicodedata.unidata_version, ("15.0.0", "16.0.0"))
+    def expected_class(self, cp, di):
+        # The tests' own statement of the rule, applied to the extract.
+        cat = self.cat(cp)
+        if cp in di:
+            return "invisible"
+        if cp in self.PUNCTUATION_LETTERS:
+            return "visible"
+        if cat == "Lm":
+            return "modifier"
+        if cat in ("Mn", "Mc", "Me", "Cc", "Cf", "Cn", "Co", "Cs"):
+            return "invisible"
+        return "keep" if cat[0] in "LN" else "visible"
+
+    def test_the_extract_parses_strictly_with_exact_property_sizes(self):
+        self.assertEqual({p: len(s) for p, s in self.ucd_data()[1].items()},
+                         {"White_Space": 25, "Dash": 31, "Default_Ignorable_Code_Point": 4174})
         with open(self.UCD, encoding="utf-8") as f:
-            self.assertIn("Unicode Character Database 15.0.0", f.readline())
-        gate_di = {cp for a, b in g.DEFAULT_IGNORABLE for cp in range(a, b + 1)}
-        self.assertEqual(gate_di, self.ucd("Default_Ignorable_Code_Point"))
-        self.assertEqual(sorted(ord(c) for c in g.PUNCTUATION_LETTERS), sorted(self.PUNCTUATION_LETTERS))
+            self.assertIn("Unicode Character Database 16.0.0", f.readline())
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "bad.txt")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("0000..10FFFF ; gc ; Cn\n0041 ; gc ; Lu\n")
+            old, self.__class__.UCD, self.__class__._ucd_cache = self.UCD, bad, None
+            try:
+                with self.assertRaises(AssertionError):
+                    self.ucd_data()
+            finally:
+                self.__class__.UCD, self.__class__._ucd_cache = old, None
+
+    def test_the_class_table_is_the_vendored_unicode_data(self):
+        """Every code point, by class, against the tests' own rule on the extract. The gate reads only its table
+        (not the running Python's categories), so a local run and CI classify every character the same way."""
+        g = self.load_gate()
+        self.assertEqual(g.CLASS_TABLE_VERSION, "16.0.0")
+        di = self.ucd("Default_Ignorable_Code_Point")
+        lookup = g.char_class.__wrapped__
+        wrong = [hex(cp) for cp in range(0x110000) if lookup(chr(cp)) != self.expected_class(cp, di)]
+        self.assertEqual(wrong[:10], [])
+        self.assertEqual(len(wrong), 0)
+        with open(GATE, encoding="utf-8") as f:
+            self.assertNotIn("unicodedata.category", f.read())
 
     def test_the_known_separators_never_split_a_name(self):
         # Every code point of the three properties, not samples of their ranges.
         g = self.load_gate()
         m = g.DenyMatcher([self.NAME])
         cps = self.ucd("White_Space") | self.ucd("Dash") | self.ucd("Default_Ignorable_Code_Point")
-        self.assertGreater(len(cps), 4000)
         missed = [hex(cp) for cp in sorted(cps)
                   if not m.search("zorbix" + chr(cp) + "quell") or not m.search("a ZORBIX" + chr(cp) * 2 + "QUELL b")]
         self.assertEqual(missed, [])
 
     def test_no_astral_character_that_is_not_a_letter_or_digit_splits_a_name(self):
-        # Chosen by unicodedata.category: every assigned code point above U+FFFF that is not a letter or digit (or
-        # is a modifier letter), unless it is written as a letter or digit. Unassigned ones: every 97th.
-        import unicodedata
+        # Chosen by the extract's category: every code point above U+FFFF that is not a letter or digit (or is a
+        # modifier letter), unless it is written as a letter or digit. Unassigned ones: every 97th.
         g = self.load_gate()
         m = g.DenyMatcher([self.NAME])
         missed, checked = [], 0
         for cp in range(0x10000, 0x110000):
-            c = chr(cp)
-            cat = unicodedata.category(c)
+            c, cat = chr(cp), self.cat(cp)
             if cat == "Cn" and cp % 97:
                 continue
-            if (cat.startswith(("L", "N")) and cat != "Lm") or self.shows_a_letter(c):
+            if (cat[0] in "LN" and cat != "Lm") or self.shows_a_letter(c):
                 continue
             checked += 1
             if not m.search("zorbix" + c + "quell"):
@@ -512,28 +560,30 @@ class PlantedCases(unittest.TestCase):
         self.assertEqual(missed[:10], [])
 
     def test_letters_used_as_punctuation_never_split_a_name(self):
-        import unicodedata
         g = self.load_gate()
         m = g.DenyMatcher([self.NAME])
-        lm = [0x640, 0x2BC, 0x2BB, 0x2B9, 0x2C8, 0x2D0, 0x30FC]
-        self.assertEqual({unicodedata.category(chr(cp)) for cp in lm}, {"Lm"})
+        lm = [0x640, 0x2BC, 0x2BB, 0x2B9, 0x2C8, 0x2D0, 0x30FC, 0x3005]
+        self.assertEqual({self.cat(cp) for cp in lm}, {"Lm"})
         for cp in lm + self.PUNCTUATION_LETTERS:
             with self.subTest(cp=hex(cp)):
                 self.assertTrue(m.search("Zorbix" + chr(cp) + "Quell"))
         self.assertTrue(m.search("Zorbix\u0640\u0640\u0640" + "Quell"))
 
     def test_an_invisible_character_before_a_literal_end_does_not_hide_it(self):
-        import unicodedata
         g = self.load_gate()
         m = g.DenyMatcher(["zz" + "_"])
         lead = g.DenyMatcher(["_" + "vexorid"])
         both = g.DenyMatcher(["zz" + "__"])
-        samples = dict(self.INVISIBLE_SAMPLES, DI_Cn=0xE0002, plain_Cn=0x378, filler=0x3164)
+        di = self.ucd("Default_Ignorable_Code_Point")
+        samples = dict(self.INVISIBLE_SAMPLES, DI_Cn=0xE0002, DI_Cf=0x200B, filler=0x3164)
         for name, cp in samples.items():
             c = chr(cp)
             if name in self.INVISIBLE_SAMPLES:
-                self.assertEqual(unicodedata.category(c), name)
+                self.assertEqual(self.cat(cp), name)
+                self.assertNotIn(cp, di, name)
                 self.assertFalse(self.shows_a_letter(c), name)
+            else:
+                self.assertIn(cp, di, name)
             with self.subTest(cls=name):
                 self.assertTrue(m.search("id zz" + c + "_12345"))
                 self.assertTrue(m.search("zz" + c + c + "_"))  # at the end of the text
@@ -547,35 +597,69 @@ class PlantedCases(unittest.TestCase):
                 self.assertFalse(m.search("id zz" + c))
                 self.assertFalse(lead.search("x-" + c + "vexor" + "id"))
                 self.assertFalse(both.search("zz" + c + "_-_ x"))
-        for text in ("id zz-12345", "id zz 12345", "id zz.12345", "id zz\u00a0_12345", "id zz\u2010_12345"):
+        for text in ("id zz-12345", "id zz 12345", "id zz.12345", "id zz\u00a0_12345", "id zz\u2010_12345",
+                     "id zz\u01c3_12345", "id zz\u01c312345"):  # a punctuation letter is visible, never skipped
             with self.subTest(text=ascii(text)):
                 self.assertFalse(m.search(text))
+
+    def test_a_long_run_of_invisibles_before_a_literal_end_stays_fast(self):
+        import time
+        g = self.load_gate()
+        m = g.DenyMatcher(["zz" + "_"])
+        run = "\u200b" * 50000
+        t0 = time.monotonic()
+        self.assertTrue(m.search("id zz" + run + "_1"))
+        self.assertFalse(m.search("id zz" + run + "-1"))
+        self.assertFalse(m.search(("zz" + "\u200b" * 50) * 1000))
+        self.assertLess(time.monotonic() - t0, 10)
 
     def test_neighbouring_letters_still_block_a_match(self):
         g = self.load_gate()
         m = g.DenyMatcher([self.NAME])
-        for text in ("zorbixa quell", "zorbix quella", "xzorbix quell", "zorbix q uell x"):
+        for text in ("zorbixa quell", "zorbix quella", "xzorbix quell"):
             with self.subTest(text=text):
-                self.assertEqual(m.search(text), text == "zorbix q uell x")  # inner separators never count
+                self.assertFalse(m.search(text))
+        self.assertTrue(m.search("zorbix q uell x"))  # inner separators never count
 
-    def test_an_entry_of_mostly_modifier_letters_is_refused_not_widened(self):
-        # All of Lm drops out, the prolonged sound mark U+30FC included. An entry that keeps fewer than MIN_ENTRY
-        # characters is a setup error (exit 2), never a one-letter skeleton that matches everything.
+    def test_entry_length_counts_modifier_letters_and_refusals_never_print_the_entry(self):
+        # All of Lm drops out of the skeleton (U+30FC, U+3005 included), but a modifier letter counts as a letter
+        # for the length, so real names are accepted. A refused entry is a setup error (exit 2) on every input
+        # path, and the entry itself never appears in stdout or stderr.
+        kana, kanji = "\u30e6\u30fc\u30b6\u30fc", "\u4f50\u3005\u6728"
         with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "a.md")
-            with open(path, "w", encoding="utf-8") as f:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com",
+                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            clean = os.path.join(d, "a.md")
+            with open(clean, "w", encoding="utf-8") as f:
                 f.write("plain text\n")
-            for entry in ("a\u30fc\u30fcb", "x\u02b9y"):
-                with self.subTest(entry=ascii(entry)):
-                    r = gate(path, cwd=d, denylist_value=entry)
-                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                    self.assertIn("too short", r.stderr)
+            git("add", "a.md")
+            git("commit", "-q", "-m", "add")
+            for entry in (kana, kanji, "abc", "zz" + "_", "x\u02b9y"):  # exactly 3 counts
+                with self.subTest(accepted=ascii(entry)):
+                    r = gate(clean, cwd=d, denylist_value=entry)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(os.path.join(d, "hit.md"), "w", encoding="utf-8") as f:
+                f.write("see " + kana + " and " + kanji + "\n")
+            for entry in (kana, kanji):
+                with self.subTest(matches=ascii(entry)):
+                    r = gate(os.path.join(d, "hit.md"), cwd=d, denylist_value=entry)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            for entry in ("ab", "a\u0301b", "\u30fc\u30fc", "a-b", "__"):
+                for args in ([clean], ["--staged"], ["--commits", "HEAD~1..HEAD"]):
+                    with self.subTest(refused=ascii(entry), args=args[0]):
+                        r = gate(*args, cwd=d, denylist_value=entry)
+                        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                        self.assertIn("too short", r.stderr)
+                        for stream in (r.stdout, r.stderr):
+                            self.assertNotIn(entry, stream)
         g = self.load_gate()
-        kana = "\u30c6\u30fc\u30d6\u30eb"  # a word with the prolonged sound mark inside
         m = g.DenyMatcher([kana])
-        self.assertTrue(m.search("x " + kana + " y"))
-        self.assertTrue(m.search("x \u30c6\u30d6\u30eb y"))  # the mark dropped: more hits, never fewer
-        self.assertFalse(m.search("x \u30c6\u30d6 y"))
+        self.assertTrue(m.search("x \u30e6\u30b6\u30fc y"))  # the inner mark dropped: more hits, never fewer
+        self.assertFalse(m.search("x \u30e6\u30b6 y"))  # a trailing one is a literal end, like the "_" of "zz_"
 
     def test_rows_only_the_skeleton_can_catch(self):
         # Hardening, not new coverage: PR 16 already caught these rows, through the literal matcher first. Each
