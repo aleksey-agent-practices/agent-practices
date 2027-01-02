@@ -11,11 +11,20 @@ name: privacy-gate-pr
 # maintainer's scripts/check-fork-pr.sh does. Everything from the triggering run (head SHA, repository name) is
 # data: it reaches a step only through env, never inside a script.
 #
-# The deny-list secret lives in the "privacy-gate" environment (main only) and is used only for pull requests from
-# this repository. Never for forks: their author controls the input and reads the result. Forks get main's gate
-# with its built-in rules here, and a maintainer runs scripts/check-fork-pr.sh with the deny list before merging
-# (CONTRIBUTING.md). Deny-list hits print only a count (--hide-denylist-locations): this repository's logs are
-# public. The result is posted as the commit status "privacy-gate-pr" on the pull request's head commit.
+# Two jobs, two status contexts, never shared. A commit status belongs to the SHA repository-wide and the newest
+# one of a context wins, so a weaker job must never be able to overwrite a stronger one's result:
+# - privacy-gate-denylist (pull requests from this repository) posts "privacy-gate-pr". It is the only job with
+#   the deny list (the PRIVACY_DENYLIST secret in the "privacy-gate" environment, main only), and it posts with a
+#   token of the privacy-gate GitHub App (PRIVACY_GATE_APP_CLIENT_ID and PRIVACY_GATE_APP_KEY, same env.), not
+#   GITHUB_TOKEN. A pull request's own ci.yml runs with a GITHUB_TOKEN and could post any context name, so the
+#   ruleset requires "privacy-gate-pr" from this App only (docs/privacy-gate-pr.md). Without the App secrets
+#   nothing is posted and the required check stays missing, which blocks the merge.
+# - privacy-gate-fork (pull requests from forks) posts "privacy-gate-fork": main's gate with its built-in rules
+#   only, never the deny list (the fork's author controls the input and reads the result). It never posts
+#   "privacy-gate-pr", so a fork pull request cannot pass the required check on its own; docs/privacy-gate-pr.md
+#   says how a maintainer takes one in.
+# Each job has its own concurrency group and nothing is cancelled. Deny-list hits print only a count
+# (--hide-denylist-locations): this repository's logs are public.
 
 on:
   workflow_run:
@@ -24,17 +33,17 @@ on:
 
 permissions:
   contents: read
-  statuses: write
-
-concurrency:
-  group: privacy-gate-pr-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
 
 jobs:
   privacy-gate-denylist:
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     environment: privacy-gate
+    permissions:
+      contents: read
+    concurrency:
+      group: privacy-gate-denylist-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
     steps:
       - name: Check out the trusted gate (main only)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -59,10 +68,18 @@ jobs:
           MAIN_SHA: ${{ github.sha }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: python3 -I scripts/privacy-gate.py --hide-denylist-locations --commits "$MAIN_SHA..$HEAD_SHA"
-      - name: Post the result on the pull request's head commit
+      - name: Token of the privacy-gate App (commit statuses only)
+        id: status_token
         if: always()
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.PRIVACY_GATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PRIVACY_GATE_APP_KEY }}
+          permission-statuses: write
+      - name: Post the result on the pull request's head commit
+        if: always() && steps.status_token.outcome == 'success'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.status_token.outputs.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           OUTCOME: ${{ steps.gate.outcome }}
@@ -77,6 +94,12 @@ jobs:
   privacy-gate-fork:
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name != github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    concurrency:
+      group: privacy-gate-fork-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
     steps:
       - name: Check out the trusted gate (main only)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -111,6 +134,6 @@ jobs:
         run: |
           printf '%s' "$HEAD_SHA" | grep -qE '^[0-9a-f]{40}$'
           state=failure; desc="fork: built-in rules failed or did not run"
-          if [ "$OUTCOME" = "success" ]; then state=success; desc="fork: built-in rules only; a maintainer runs check-fork-pr.sh"; fi
-          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" -f state="$state" -f context=privacy-gate-pr \
+          if [ "$OUTCOME" = "success" ]; then state=success; desc="fork: built-in rules only, not the deny list"; fi
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" -f state="$state" -f context=privacy-gate-fork \
             -f description="$desc" -f target_url="$RUN_URL" > /dev/null
