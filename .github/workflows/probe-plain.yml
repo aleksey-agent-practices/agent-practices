@@ -1,7 +1,7 @@
 name: probe-plain
 # Steward probe for the privacy-gate-target startup_failure: echo only, never checks out or runs PR code. Delete after the probe.
 on:
-  pull_request_target:
+  pull_request:
 permissions:
   contents: read
 jobs:
