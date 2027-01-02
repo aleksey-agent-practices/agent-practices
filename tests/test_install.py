@@ -132,10 +132,10 @@ class Install(unittest.TestCase):
         self.assertIn("pre-commit hook", r.stdout)
         hook = os.path.join(clone, ".git", "hooks", "pre-commit")
         self.assertTrue(os.access(hook, os.X_OK))
-        ident = {**env, "PRIVACY_DENYLIST": "zq" + "plantedword", "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+        ident = {**env, "PRIVACY_DENYLIST": "zq" + "planted" + chr(0x77) + "ord", "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
                  "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
         with open(os.path.join(clone, "planted.md"), "w") as f:
-            f.write("ask " + "zq" + "plantedword\n")
+            f.write("ask " + "zq" + "planted" + chr(0x77) + "ord\n")
         subprocess.run(["git", "-C", clone, "add", "planted.md"], check=True)
         r = subprocess.run(["git", "-C", clone, "commit", "-m", "planted"], capture_output=True, text=True, env=ident)
         self.assertNotEqual(r.returncode, 0, "the pre-commit hook let a deny-list word through")

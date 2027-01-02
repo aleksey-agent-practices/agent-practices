@@ -15,7 +15,8 @@ It fails (exit 1) on:
   home-path    absolute home paths (/home/<user>, /Users/<user>, C:\\Users\\<user>)
   id           agent-tool object ids: a short type prefix (thread, project, host, section, environment,
                message), an underscore, and a random lower-case id with at least one digit
-  denylist     every line of the deny list, case-insensitive, at word boundaries
+  denylist     every line of the deny list, case-insensitive, at word boundaries, in any spacing (and always
+               at least what the plain case-insensitive match flags)
 --web-merge-head SHA leaves one field out of the scan: the author email (%ae) of that one commit, and only when
 it has exactly two parents and its committer name and email are exactly GitHub's web-flow identity. A web merge
 copies the merging person's account email there. The workflow passes the SHA only after scripts/web-merge-head.sh
@@ -29,7 +30,15 @@ The deny list is read from the PRIVACY_DENYLIST environment variable (one entry 
 untracked .privacy-denylist file at the repository root (or --denylist FILE). Lines starting with '#' are
 comments. An entry is literal text; an alphanumeric end of an entry must sit at a word boundary, so "abc"
 does not match "abcd", while "id_" matches "id_123". A '*' at either end drops that boundary: "abc*" matches
-"AbcClient" and "abc2", "*abc" matches "myabc". With no deny list at all the gate fails (exit 2),
+"AbcClient" and "abc2", "*abc" matches "myabc". An entry is a name, so any spelling of it counts: the entry
+and each line are both folded (NFKD, full casefold, one code point at a time) and reduced to their letters and
+digits (everything else, such as spaces, dashes, punctuation, invisible characters and accents, is dropped), and
+the entry is found in the line.
+"Foo Bar", "FooBar", "foo-bar" and "foobar" each match "FooBar", "Foo Bar", "FOO-BAR", "foo_bar" and "f.oo bar";
+"Straße" matches "STRASSE", and composed and decomposed accents are equal (separators at the ends of an entry
+stay literal; so "foobar" also matches "foo/bar"). An entry whose folded form without separators is shorter than 3 characters or has no letter or
+digit ("-", "ab", "1.0") is a setup error (exit 2), because it would match nearly every line.
+With no deny list at all the gate fails (exit 2),
 so a local run that skips the private words never looks like a full pass. --allow-missing-denylist runs
 the built-in rules alone and prints a visible notice instead (for CI before the deny-list secret exists;
 on GitHub Actions the notice is also an annotation). --no-denylist skips it silently (tests, and fork
@@ -56,6 +65,7 @@ import re
 import stat
 import subprocess
 import sys
+import unicodedata
 
 ALLOWED_HOSTS = ("example.com", "example.org", "example.net", "github.com")
 
@@ -112,8 +122,84 @@ def load_denylist(args, root):
     return clean, sources
 
 
-def denylist_regex(entries, loose=False):
-    """loose=True drops the word boundaries: in binary data a word can sit next to any byte."""
+MIN_ENTRY = 3  # characters in an entry's skeleton plus its literal end separators, at least one a letter or digit
+ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+def fold_char(c):
+    """One code point, folded: NFKD, full casefold, NFKD. Decomposed on both sides, so a composed and a decomposed
+    accent compare equal and a combining mark after a name stays its own character."""
+    return unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", c).casefold())
+
+
+def fold(text):
+    """(folded text, origin): the text folded one code point at a time, and for each folded character the index
+    of the original character it came from."""
+    chars, origin = [], []
+    for i, c in enumerate(text):
+        for f in fold_char(c):
+            chars.append(f)
+            origin.append(i)
+    # Canonical ordering (Unicode 3.11): a run of combining marks is sorted by combining class, as whole-string
+    # NFD would do, so "e" + dot below + circumflex and "e" + circumflex + dot below fold to the same text.
+    i, n = 0, len(chars)
+    while i < n:
+        if unicodedata.combining(chars[i]):
+            j = i
+            while j < n and unicodedata.combining(chars[j]):
+                j += 1
+            run = sorted(zip(chars[i:j], origin[i:j]), key=lambda p: unicodedata.combining(p[0]))
+            chars[i:j], origin[i:j] = [p[0] for p in run], [p[1] for p in run]
+            i = j
+        else:
+            i += 1
+    return "".join(chars), origin
+
+
+def is_sep(c):
+    """Used on both sides, after the fold: everything that is NOT a Unicode letter or digit (categories L* and N*)
+    is a separator and drops out of the skeleton. An allow-list of what is kept, so no class of dash, space,
+    invisible, filler, control, punctuation ("/", "\u00b7") or combining mark can split a name. The cost is a few
+    more hits on text such as "foo/bar" for the entry "foobar", which fail closed."""
+    return c in FILLERS or not unicodedata.category(c).startswith(("L", "N"))
+
+
+# Hangul fillers: letters by category, but invisible (Default_Ignorable_Code_Point), so they drop out too.
+FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
+
+
+def skeleton(folded):
+    """(the folded text without separators, the index in the folded text of each kept character)."""
+    keep = [i for i, c in enumerate(folded) if not is_sep(c)]
+    return "".join(folded[i] for i in keep), keep
+
+
+class Entry:
+    """One deny-list entry, reduced to its skeleton. Separators at either end stay literal ("id_" still needs
+    its "_"); '*' at an end drops that end's word boundary. The boundary applies where main's did: at an end
+    whose original character is a letter or digit."""
+
+    def __init__(self, raw):
+        self.open_left, self.open_right = raw.startswith("*"), raw.endswith("*")
+        plain = raw.strip("*")
+        self.edge_left = bool(plain) and plain[0].isalnum()
+        self.edge_right = bool(plain) and plain[-1].isalnum()
+        core = fold(plain)[0]
+        n = len(core)
+        lead = next((i for i, c in enumerate(core) if not is_sep(c)), n)
+        tail = next((n - i for i, c in enumerate(reversed(core)) if not is_sep(c)), lead)
+        self.lead, self.tail = core[:lead], core[tail:]
+        self.skel = skeleton(core[lead:tail])[0]
+
+    def too_short(self):
+        # the literal end separators count ("zz_" is a 3-character prefix entry); inner ones do not ("1.0" is 2)
+        return len(self.lead + self.skel + self.tail) < MIN_ENTRY or not any(c.isalnum() for c in self.skel)
+
+
+def literal_regex(entries, loose=False):
+    """The matcher main had before spellings were added, unchanged: each entry literally, case-insensitive (the
+    regex engine's own case table), at ASCII word boundaries. DenyMatcher always runs it first, so the gate never
+    flags less than this. loose=True drops the word boundaries: in binary data a word can sit next to any byte."""
     parts = []
     for entry in entries:
         open_left, open_right = entry.startswith("*"), entry.endswith("*")
@@ -124,6 +210,86 @@ def denylist_regex(entries, loose=False):
         right = r"(?![A-Za-z0-9])" if entry[-1].isalnum() and not open_right and not loose else ""
         parts.append(left + re.escape(entry) + right)
     return re.compile("|".join(parts), re.IGNORECASE) if parts else None
+
+
+class DenyMatcher:
+    """Finds a deny-list entry in any spelling. Two matchers, and a hit in either one is a finding:
+    1. literal_regex, main's matcher unchanged. So "never less than main" holds by construction, whatever corner
+       of Unicode case folding the skeleton below handles differently (dotless i, dotted I, Kelvin sign, ...).
+    2. The skeleton, which only ADDS detections: the line is folded one code point at a time (keeping where each
+       folded character came from, combining marks in canonical order) and reduced to its skeleton the same way
+       as each entry; the entry's skeleton is found by plain substring search (linear, no per-character regex).
+       Word boundaries use main's rule: the ORIGINAL character next to the match must not be an ASCII letter or
+       digit. loose=True drops the boundaries (binary data)."""
+
+    def __init__(self, entries, loose=False):
+        self.literal = literal_regex(entries, loose)
+        self.entries = [e for e in (Entry(x) for x in entries) if e.skel]
+        self.loose = loose
+
+    def search(self, text):
+        if self.literal is not None and self.literal.search(text):
+            return True
+        folded, origin = fold(text)
+        skel, index = skeleton(folded)
+        return any(self._found(e, text, folded, origin, skel, index) for e in self.entries)
+
+    def _found(self, e, text, folded, origin, skel, index):
+        at = skel.find(e.skel)
+        while at != -1:
+            start, end = index[at], index[at + len(e.skel) - 1] + 1
+            if self._fits(e, text, folded, origin, start, end):
+                return True
+            at = skel.find(e.skel, at + 1)  # a candidate that fails its boundary never hides a later one
+        return False
+
+    def _fits(self, e, text, folded, origin, start, end):
+        left, right = start - len(e.lead), end + len(e.tail)
+        if e.lead and (left < 0 or folded[left:start] != e.lead):
+            return False
+        if e.tail and folded[end:right] != e.tail:
+            return False
+        if self.loose:
+            return True
+        if not e.open_left and e.edge_left and not self._clear_before(text, origin, left):
+            return False
+        if not e.open_right and e.edge_right and not self._clear_after(text, folded, origin, right):
+            return False
+        return True
+
+    @staticmethod
+    def _clear_before(text, origin, left):
+        """The original character before the match is not an ASCII letter or digit. A match that starts inside
+        one character's expansion has that character itself as its neighbour."""
+        if left == 0:
+            return True
+        o = origin[left]
+        neighbour = text[o] if origin[left - 1] == o else (text[o - 1] if o > 0 else "")
+        return neighbour not in ASCII_ALNUM
+
+    @staticmethod
+    def _clear_after(text, folded, origin, right):
+        if right >= len(folded):
+            return True
+        last = origin[right - 1]
+        neighbour = text[last] if origin[right] == last else (text[last + 1] if last + 1 < len(text) else "")
+        return neighbour not in ASCII_ALNUM
+
+
+def check_entries(entries):
+    """A deny-list entry whose skeleton (folded, inner separators and '*' dropped) is shorter than MIN_ENTRY or has no
+    letter or digit is a setup error (exit 2), never a scan. The entry itself is never printed."""
+    short = [e for e in entries if Entry(e).too_short()]
+    if short:
+        print(f"privacy-gate: {len(short)} deny-list entr{'y is' if len(short) == 1 else 'ies are'} too short "
+              f"(fewer than {MIN_ENTRY} letters, digits or other non-separator characters, or no letter or digit); "
+              "fix the deny list value (one name per line)", file=sys.stderr)
+        sys.exit(2)
+
+
+def denylist_regex(entries, loose=False):
+    """The deny-list matcher (kept under its old name for callers): an object with .search(text)."""
+    return DenyMatcher(entries, loose) if entries else None
 
 
 def allowed_host(host):
@@ -313,6 +479,7 @@ def main(argv):
               "  .privacy-denylist file (local), one private word per line. Without one the gate would check\n"
               "  nothing that matters, so it refuses to pass.", file=sys.stderr)
         return 2
+    check_entries(entries)
     deny, deny_loose = denylist_regex(entries), denylist_regex(entries, loose=True)
     findings, scanned, binaries = [], 0, 0
 
