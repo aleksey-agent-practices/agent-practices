@@ -66,6 +66,64 @@ jobs:
           # check read green here before, while private words were never checked.
           python3 -I scripts/privacy-gate.py --commits "$range" ${head:+--web-merge-head "$head"}
 
+  # Compare tests for information. Only the guard mutation sample gates this job.
+  # A PR can remove this job until an organization ruleset requires the workflow from main.
+  mutants:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Mutation sample on changed lines
+        working-directory: head
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # One-time bootstrap for the PR introducing the sampler. Only a successful
+          # lookup with no entry in the base commit permits a report from the head.
+          # Once on main, a broken checkout or gate must fail without a fallback.
+          readonly BOOTSTRAP_BASE=89e369eaa6b3fbd6545c1c4d3e5e2218d324faf2
+          entry=$(git -C ../base ls-tree "$BASE_SHA" -- skills/verify/mutate.py)
+          if [ -z "$entry" ] && [ "$BASE_SHA" = "$BOOTSTRAP_BASE" ]; then
+            notice="bootstrap: no mutation gate on the base yet; this PR adds it; later PRs are judged by the base's copy"
+            echo "::notice::$notice"
+            echo "$notice" >> "$GITHUB_STEP_SUMMARY"
+            # Leave time to write the summary when the 600-second budget expires.
+            if ! timeout --kill-after=5s 615s python3 -I skills/verify/mutate.py --base "$BASE_SHA" --seed "$HEAD_SHA:$BASE_SHA" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto; then
+              echo "Bootstrap report only. The head sampler returned a nonzero status." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+          test -n "$entry"
+          test -f ../base/skills/verify/mutate.py
+          test ! -L ../base/skills/verify/mutate.py
+          python3 -I ../base/skills/verify/mutate.py --base "$BASE_SHA" --seed "$HEAD_SHA:$BASE_SHA" --guard-only --budget 600 --summary "$GITHUB_STEP_SUMMARY" -- auto
+      - name: Red on base (report only, not a gate)
+        if: always() && !cancelled()
+        working-directory: head
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: >-
+          timeout --kill-after=5s 240s python3 -I skills/verify/red-on-base.py --base "$BASE_SHA" --summary "$GITHUB_STEP_SUMMARY"
+          || { rc=$?; if [ "$rc" = 2 ]; then exit 2; fi;
+          echo "Red on base unavailable (report only, not a gate)" >> "$GITHUB_STEP_SUMMARY"; }
+
   tests:
     runs-on: ubuntu-latest
     steps:

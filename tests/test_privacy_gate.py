@@ -1366,7 +1366,7 @@ class PushJobReader(unittest.TestCase):
             events, jobs, _ = read_workflow(f.read())
         self.assertEqual(events, {"pull_request", "push"})
         self.assertEqual([(name, exempt) for name, exempt, _ in jobs],
-                         [("privacy-gate", True), ("privacy-gate-main", False), ("tests", False)])
+                         [("privacy-gate", True), ("privacy-gate-main", False), ("mutants", True), ("tests", False)])
         strings = {name: "\n".join(found) for name, _, found in jobs}
         self.assertIn('python3 -I scripts/privacy-gate.py --commits "$range"', strings["privacy-gate-main"])
         # the pull request job keeps its flag (it is exempt, not unread)
