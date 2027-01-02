@@ -1,0 +1,116 @@
+name: privacy-gate-pr
+
+# The deny list on pull requests, after ci. It replaces privacy-gate-target.yml: GitHub blocks pull_request_target
+# on public repositories by default, so that workflow never started (startup_failure on every pull request since
+# 27 Dec 2026; https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target).
+#
+# workflow_run always runs THIS file as it is on the default branch, with the default branch's gate, so a pull
+# request cannot change either. The rule for this file: no job here ever checks out, installs or runs the pull
+# request's code. The worktree is main (asserted below). The pull request's commits are fetched as git objects
+# only, never into the worktree, and main's gate reads them through `git log` / `git show`, the same way a
+# maintainer's scripts/check-fork-pr.sh does. Everything from the triggering run (head SHA, repository name) is
+# data: it reaches a step only through env, never inside a script.
+#
+# The deny-list secret lives in the "privacy-gate" environment (main only) and is used only for pull requests from
+# this repository. Never for forks: their author controls the input and reads the result. Forks get main's gate
+# with its built-in rules here, and a maintainer runs scripts/check-fork-pr.sh with the deny list before merging
+# (CONTRIBUTING.md). Deny-list hits print only a count (--hide-denylist-locations): this repository's logs are
+# public. The result is posted as the commit status "privacy-gate-pr" on the pull request's head commit.
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: privacy-gate-pr-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  privacy-gate-denylist:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: privacy-gate
+    steps:
+      - name: Check out the trusted gate (main only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the change as git objects (no checkout)
+        env:
+          MAIN_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          printf '%s' "$HEAD_SHA" | grep -qE '^[0-9a-f]{40}$'
+          git fetch -q --no-tags origin "$HEAD_SHA"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          test "$(git rev-parse HEAD)" = "$MAIN_SHA"
+          test -z "$(git status --porcelain)"
+      - name: Privacy gate with the deny list
+        id: gate
+        env:
+          PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
+          MAIN_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 -I scripts/privacy-gate.py --hide-denylist-locations --commits "$MAIN_SHA..$HEAD_SHA"
+      - name: Post the result on the pull request's head commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          OUTCOME: ${{ steps.gate.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          printf '%s' "$HEAD_SHA" | grep -qE '^[0-9a-f]{40}$'
+          state=failure; desc="deny list: findings or the gate did not run"
+          if [ "$OUTCOME" = "success" ]; then state=success; desc="deny list: clean"; fi
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" -f state="$state" -f context=privacy-gate-pr \
+            -f description="$desc" -f target_url="$RUN_URL" > /dev/null
+
+  privacy-gate-fork:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the trusted gate (main only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the change as git objects (no checkout)
+        env:
+          MAIN_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          printf '%s' "$HEAD_SHA" | grep -qE '^[0-9a-f]{40}$'
+          git fetch -q --no-tags origin "$HEAD_SHA"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          test "$(git rev-parse HEAD)" = "$MAIN_SHA"
+          test -z "$(git status --porcelain)"
+      - name: Privacy gate, built-in rules (no deny list on forks)
+        id: gate
+        env:
+          MAIN_SHA: ${{ github.sha }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 -I scripts/privacy-gate.py --no-denylist --commits "$MAIN_SHA..$HEAD_SHA"
+      - name: Post the result on the pull request's head commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          OUTCOME: ${{ steps.gate.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          printf '%s' "$HEAD_SHA" | grep -qE '^[0-9a-f]{40}$'
+          state=failure; desc="fork: built-in rules failed or did not run"
+          if [ "$OUTCOME" = "success" ]; then state=success; desc="fork: built-in rules only; a maintainer runs check-fork-pr.sh"; fi
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" -f state="$state" -f context=privacy-gate-pr \
+            -f description="$desc" -f target_url="$RUN_URL" > /dev/null

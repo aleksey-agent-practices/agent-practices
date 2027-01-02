@@ -12,6 +12,11 @@
 
 ### Changed
 
+- CI: the deny list on pull requests moves from `pull_request_target` (`.github/workflows/privacy-gate-target.yml`, removed) to
+  `workflow_run` after ci (`.github/workflows/privacy-gate-pr.yml`). GitHub blocks `pull_request_target` on public
+  repositories by default, so the old workflow never started: every run since 27 Dec 2026 was a startup_failure and
+  the deny list never ran on a pull request. The new workflow runs main's copy, checks out main only, fetches the
+  head as git objects, and posts the commit status `privacy-gate-pr` on the pull request's head commit.
 - CI: the pull_request_target jobs (deny list, forks) move to `.github/workflows/privacy-gate-target.yml` and
   no longer check out the pull request at all: the base commit is the worktree and the change is fetched as git
   objects, as `scripts/check-fork-pr.sh` does. `ci.yml` keeps only `pull_request` and `push` jobs. Deny-list

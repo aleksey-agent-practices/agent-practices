@@ -10,7 +10,8 @@ permissions:
 
 jobs:
   # No job in this file runs on pull_request_target, and the only secret here is privacy-gate-main's, on pushes to
-  # main (merged, reviewed code). The deny list on pull requests is in privacy-gate-target.yml.
+  # main (merged, reviewed code). The deny list on pull requests is in privacy-gate-pr.yml (workflow_run after
+  # this workflow, with main's copy of the gate).
   #
   # Built-in rules on every pull request, from the change's own copy, with no secret at all: a pull request
   # can rewrite this file, so nothing secret may be reachable from a pull_request run.
@@ -35,7 +36,7 @@ jobs:
           python3 -I scripts/privacy-gate.py --allow-missing-denylist --commits "$range"
       - name: Fork notice
         if: github.event.pull_request.head.repo.full_name != github.repository
-        run: echo "::notice title=privacy-gate::The deny list does not run on pull requests from forks. privacy-gate-fork (privacy-gate-target.yml) runs the base branch's gate; a maintainer runs scripts/check-fork-pr.sh with the deny list before merging."
+        run: echo "::notice title=privacy-gate::The deny list does not run on pull requests from forks. privacy-gate-fork (privacy-gate-pr.yml) runs main's gate; a maintainer runs scripts/check-fork-pr.sh with the deny list before merging."
 
   # Pushes to main (merged, reviewed code): the full gate with the deny list. The secret lives in the
   # "privacy-gate" environment, limited to the main branch.

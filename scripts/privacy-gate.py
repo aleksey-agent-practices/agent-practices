@@ -35,7 +35,8 @@ the built-in rules alone and prints a visible notice instead (for CI before the 
 on GitHub Actions the notice is also an annotation). --no-denylist skips it silently (tests, and fork
 pull requests in CI, where the deny list must never run).
 On GitHub Actions, with no deny list loaded, both flags are refused (exit 2) unless the event is
-pull_request or pull_request_target, and option abbreviations are off, so a push to main always checks it.
+pull_request or pull_request_target (or, for --no-denylist only, a workflow_run that follows a pull_request run:
+the fork job of privacy-gate-pr.yml), and option abbreviations are off, so a push to main always checks it.
 
 Deny-list hits never print the matched entry or the line, only file:line and the rule, so CI logs do not
 publish the private words the list exists to hide. Other rules print the matched text with its middle masked.
@@ -49,6 +50,7 @@ an untrusted author can read (a pull request from a fork): file:line would let t
 Exit codes: 0 clean, 1 findings, 2 bad usage or no deny list.
 """
 import argparse
+import json
 import os
 import re
 import stat
@@ -254,6 +256,24 @@ def files_under(paths):
             yield p
 
 
+def pull_request_event(optional):
+    """True when this GitHub Actions run is for a pull request, so the deny list may be made optional. A
+    workflow_run counts only for --no-denylist and only when the run it follows was itself a pull_request run (the
+    fork job in privacy-gate-pr.yml); its event payload is read from GITHUB_EVENT_PATH, and anything unreadable
+    counts as not a pull request."""
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    if event in ("pull_request", "pull_request_target"):
+        return True
+    if event != "workflow_run" or optional != ["--no-denylist"]:
+        return False
+    try:
+        with open(os.environ.get("GITHUB_EVENT_PATH", ""), encoding="utf-8") as f:
+            payload = json.load(f)
+        return payload["workflow_run"]["event"] == "pull_request"
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="privacy-gate", description="Fail on private data before it is published.",
                                  allow_abbrev=False)  # "--allow" or "--no-d" must not reach an optional deny list
@@ -276,7 +296,7 @@ def main(argv):
     optional = [f for f, on in (("--allow-missing-denylist", args.allow_missing_denylist),
                                 ("--no-denylist", args.no_denylist)) if on]
     if optional and not entries and os.environ.get("GITHUB_ACTIONS") == "true" and \
-            os.environ.get("GITHUB_EVENT_NAME") not in ("pull_request", "pull_request_target"):
+            not pull_request_event(optional):
         print(f"privacy-gate: FAIL {optional[0]} is allowed on GitHub Actions only on pull requests "
               f"(event: {os.environ.get('GITHUB_EVENT_NAME') or 'unknown'}). A push, schedule or manual run "
               "must check the deny list, so it refuses to make it optional.", file=sys.stderr)

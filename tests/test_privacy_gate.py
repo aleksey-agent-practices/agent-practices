@@ -638,20 +638,24 @@ class ForkCheck(unittest.TestCase):
         wf = os.path.join(ROOT, ".github", "workflows")
         with open(os.path.join(wf, "ci.yml")) as f:
             ci = f.read()
-        with open(os.path.join(wf, "privacy-gate-target.yml")) as f:
+        with open(os.path.join(wf, "privacy-gate-pr.yml")) as f:
             target = f.read()
         jobs = target.split("\n  privacy-gate-")
         def job(name):
             found = [j for j in jobs if j.startswith(name.removeprefix("privacy-gate-") + ":\n")]
             self.assertEqual(len(found), 1, name)
             return found[0]
-        fork = "github.event.pull_request.head.repo.full_name != github.repository"
-        same = "github.event.pull_request.head.repo.full_name == github.repository"
+        pr = "github.event.workflow_run.event == 'pull_request'"
+        fork = "github.event.workflow_run.head_repository.full_name != github.repository"
+        same = "github.event.workflow_run.head_repository.full_name == github.repository"
         deny = job("privacy-gate-denylist")
+        self.assertIn(pr, deny)
         self.assertIn(same, deny)
         self.assertIn("environment: privacy-gate", deny)
         self.assertIn("--hide-denylist-locations", deny)
+        self.assertNotIn("--allow-missing", deny)
         forkjob = job("privacy-gate-fork")
+        self.assertIn(pr, forkjob)
         self.assertIn(fork, forkjob)
         self.assertNotIn("environment:", forkjob)
         self.assertNotIn("secrets.", forkjob)
@@ -660,25 +664,44 @@ class ForkCheck(unittest.TestCase):
         self.assertIn('range="$BASE_SHA..$HEAD_SHA"', ci)
 
     def test_no_job_with_a_secret_or_pull_request_target_runs_head_code(self):
-        """pull_request_target and secrets never meet the pull request's code: in privacy-gate-target.yml every
-        checkout is the base commit, and ci.yml (which runs head code) has no pull_request_target and its only
-        secret is on pushes to main."""
+        """Secrets never meet the pull request's code: privacy-gate-pr.yml runs on workflow_run (main's copy), every
+        checkout is main, the head commit is only fetched as objects, and values from the triggering run reach a
+        step only through env. ci.yml (which runs head code) has no pull_request_target, and its only secret is on
+        pushes to main. No workflow uses pull_request_target: GitHub blocks it on public repositories by default."""
         wf = os.path.join(ROOT, ".github", "workflows")
-        with open(os.path.join(wf, "privacy-gate-target.yml")) as f:
+        with open(os.path.join(wf, "privacy-gate-pr.yml")) as f:
             target = f.read()
         with open(os.path.join(wf, "ci.yml")) as f:
             ci = f.read()
+        events, jobs, _ = read_workflow(target)
+        self.assertEqual(events, {"workflow_run"})
+        self.assertEqual([name for name, _, _ in jobs], ["privacy-gate-denylist", "privacy-gate-fork"])
         refs = re.findall(r"^\s+ref: (.+)$", target, re.M)
-        self.assertEqual(refs, ["${{ github.event.pull_request.base.sha }}"] * 2)
-        self.assertNotIn("repository: ${{ github.event.pull_request.head", target)
+        self.assertEqual(refs, ["${{ github.sha }}"] * 2)
+        self.assertNotIn("repository: ${{", target)
         self.assertNotIn("working-directory", target)
         self.assertEqual(target.count("persist-credentials: false"), target.count("actions/checkout@"))
+        for line in target.splitlines():
+            if "${{" in line and "github.event" in line:  # event data only in env values and job conditions
+                stripped = line.strip()
+                self.assertTrue(re.match(r"^(if|[A-Z_]+): ", stripped) or stripped.startswith("group:"), line)
+        for name in os.listdir(wf):
+            with open(os.path.join(wf, name)) as f:
+                self.assertNotIn("pull_request_target", read_workflow(f.read())[0], name)
         self.assertNotIn("pull_request_target", ci.split("jobs:")[0])
         self.assertNotIn("pull_request_target", ci.split("jobs:")[1].replace("No job in this file runs on pull_request_target", ""))
         self.assertEqual(ci.count("secrets."), 1)
         main_job = ci[ci.index("  privacy-gate-main:"):ci.index("  tests:")]
         self.assertIn("if: github.event_name == 'push'", main_job)
         self.assertIn("secrets.", main_job)
+
+    def test_the_result_is_posted_on_the_head_commit(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "privacy-gate-pr.yml")) as f:
+            target = f.read()
+        self.assertIn("statuses: write", target)
+        self.assertEqual(target.count('"repos/$REPO/statuses/$HEAD_SHA"'), 2)
+        self.assertEqual(target.count("if: always()"), 2)
+        self.assertEqual(target.count("grep -qE '^[0-9a-f]{40}$'"), 4)
 
     def test_push_to_main_never_skips_a_required_input(self):
         """Retro #1 (31 Dec): a gate that skips a required input on main reads green and checked nothing. Every job
@@ -989,8 +1012,8 @@ class PushJobReader(unittest.TestCase):
         self.assertIn('python3 -I scripts/privacy-gate.py --commits "$range"', strings["privacy-gate-main"])
         # the pull request job keeps its flag (it is exempt, not unread)
         self.assertIn("privacy-gate.py --allow-missing-denylist", strings["privacy-gate"])
-        with open(os.path.join(ROOT, ".github", "workflows", "privacy-gate-target.yml")) as f:
-            self.assertEqual(read_workflow(f.read())[0], {"pull_request_target"})
+        with open(os.path.join(ROOT, ".github", "workflows", "privacy-gate-pr.yml")) as f:
+            self.assertEqual(read_workflow(f.read())[0], {"workflow_run"})
 
 
 class OptionalDenylistOnlyOnPullRequests(unittest.TestCase):
@@ -1026,6 +1049,32 @@ class OptionalDenylistOnlyOnPullRequests(unittest.TestCase):
                         r = gate(flag, path, denylist_value=None, cwd=d, ci=ci)
                         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                         self.assertIn("only on pull requests", r.stderr)
+
+    def run_event(self, flag, payload):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.clean_file(d)
+            ev = os.path.join(d, "event.json")
+            with open(ev, "w") as f:
+                f.write(payload)
+            return gate(flag, path, denylist_value=None, cwd=d,
+                        ci={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": ev})
+
+    def test_a_workflow_run_after_a_pull_request_allows_only_no_denylist(self):
+        # privacy-gate-pr.yml's fork job: --no-denylist on a workflow_run that follows a pull_request run.
+        pr = '{"workflow_run": {"event": "pull_request"}}'
+        r = self.run_event("--no-denylist", pr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_event("--allow-missing-denylist", pr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        for payload in ('{"workflow_run": {"event": "push"}}', '{"workflow_run": {}}', "{}", "[]", "broken", ""):
+            with self.subTest(payload=payload):
+                r = self.run_event("--no-denylist", payload)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("only on pull requests", r.stderr)
+        with tempfile.TemporaryDirectory() as d:  # no event file at all
+            r = gate("--no-denylist", self.clean_file(d), denylist_value=None, cwd=d,
+                     ci={"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_run"})
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
     def test_abbreviations_are_refused_everywhere(self):
         with tempfile.TemporaryDirectory() as d:
