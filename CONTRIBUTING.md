@@ -20,17 +20,19 @@ and `github.com`, absolute home paths, and every word on the deny list.
   `PRIVACY_DENYLIST` environment variable. Locally, without a deny list the gate fails on purpose. In CI the
   list comes from the `PRIVACY_DENYLIST` secret in a GitHub environment named `privacy-gate` whose deployment
   branches are limited to `main`. Pull requests from this repository get the deny list only through the
-  `privacy-gate-denylist` job, which runs the base branch's workflow and gate and reads the change as data;
-  the `privacy-gate` job on a pull request has no secret. Pushes to `main` run `privacy-gate-main` in the same
-  environment. While the secret is not set, the pull request jobs run the built-in rules only and show a
-  warning that the deny list was skipped, so run the gate locally with your list before you push; on `main`,
-  `privacy-gate-main` fails without it.
+  `privacy-gate-denylist` job (`.github/workflows/privacy-gate-pr.yml`). It runs after `ci`, from `main`'s copy
+  of the workflow and the gate, and reads the change as data. It posts the commit status `privacy-gate-pr`,
+  which the ruleset requires from the privacy-gate App only (`docs/privacy-gate-pr.md`). Without the secret
+  the gate fails and the status is a failure. The `privacy-gate` job on a pull request has no secret. Pushes
+  to `main` run `privacy-gate-main` in the same environment, which fails without the secret.
 - **Pull requests from forks.** The deny list never runs on them in CI: their author could use any result to
-  test guesses for the private words. CI runs the base branch's gate on them without the deny list
-  (`privacy-gate-fork`). Before merging one, a maintainer runs, from a clean checkout of `origin/main` with
+  test guesses for the private words. CI runs the base branch's gate on them without the deny list and posts
+  `privacy-gate-fork`, never `privacy-gate-pr`, so a fork pull request cannot pass the required check on its
+  own. Before taking one in, a maintainer reads the diff and runs, from a clean checkout of `origin/main` with
   the deny list set, `scripts/check-fork-pr.sh <number>`. It fetches the pull request's commits as data and
-  runs main's own gate over them. Never check out a fork's branch and run its scripts with the deny list
-  around: its copy of the gate, or any file in it, could read the list.
+  runs main's own gate over them. Then the maintainer pushes the same commits to a branch here and opens a pull
+  request from it (`docs/privacy-gate-pr.md`). Never check out a fork's branch and run its scripts with the
+  deny list around: its copy of the gate, or any file in it, could read the list.
 - Run it before every push: `python3 scripts/privacy-gate.py`. With `--commits origin/main..HEAD` it also
   checks your commit messages and every line your commits add, so data you added and removed again (still in
   the public history) is caught too.
