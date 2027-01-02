@@ -470,7 +470,11 @@ class PlantedCases(unittest.TestCase):
         import unicodedata
         g = self.load_gate()
         self.assertEqual(g.UNICODE_VERSION, "15.0.0")
-        self.assertEqual(unicodedata.unidata_version, g.UNICODE_VERSION)  # the categories come from this Python
+        # The categories come from the running Python. Its Unicode version must be one whose Default_Ignorable,
+        # White_Space and Dash were compared with this table: 16.0.0 has the same Default_Ignorable and White_Space
+        # and adds one Dash (U+10D6E, unassigned in 15.0.0, so it drops out either way). Any other version fails
+        # here until someone compares it.
+        self.assertIn(unicodedata.unidata_version, ("15.0.0", "16.0.0"))
         with open(self.UCD, encoding="utf-8") as f:
             self.assertIn("Unicode Character Database 15.0.0", f.readline())
         gate_di = {cp for a, b in g.DEFAULT_IGNORABLE for cp in range(a, b + 1)}

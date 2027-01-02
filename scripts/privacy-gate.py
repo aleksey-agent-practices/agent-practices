@@ -158,8 +158,8 @@ def fold(text):
 # The one character-class table of the gate. Both rules below (the skeleton's is_sep and the literal end's
 # invisible) are read from char_class, so they cannot drift apart. Its data: Python's unicodedata categories and
 # DEFAULT_IGNORABLE, Default_Ignorable_Code_Point from the Unicode Character Database 15.0.0 (the version of
-# Python 3.12's unicodedata; tests/data/ucd-15.0.0-separators.txt is the tests' own copy, and a test checks that
-# the two agree).
+# Python 3.12's unicodedata; unchanged in 16.0.0; tests/data/ucd-15.0.0-separators.txt is the tests' own copy, and
+# a test checks that the two agree and which unicodedata versions were compared).
 UNICODE_VERSION = "15.0.0"
 DEFAULT_IGNORABLE = (
     (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180D),
