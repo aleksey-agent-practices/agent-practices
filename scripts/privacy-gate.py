@@ -158,12 +158,26 @@ def is_sep(c):
     """Used on both sides, after the fold: everything that is NOT a Unicode letter or digit (categories L* and N*)
     is a separator and drops out of the skeleton. An allow-list of what is kept, so no class of dash, space,
     invisible, filler, control, punctuation ("/", "\u00b7") or combining mark can split a name. The cost is a few
-    more hits on text such as "foo/bar" for the entry "foobar", which fail closed."""
-    return c in FILLERS or not unicodedata.category(c).startswith(("L", "N"))
+    more hits on text such as "foo/bar" for the entry "foobar", which fail closed. Letters that act as punctuation
+    drop out too: every modifier letter (category Lm: the modifier apostrophes U+02BC and U+02BB, the Arabic
+    tatweel U+0640, primes, the Japanese prolonged sound mark), the click letters that look like "|", "||", "!"
+    and the saltillo that looks like an apostrophe, and the invisible Hangul fillers."""
+    if c in FILLERS or c in PUNCTUATION_LETTERS:
+        return True
+    cat = unicodedata.category(c)
+    return cat == "Lm" or not cat.startswith(("L", "N"))
 
 
 # Hangul fillers: letters by category, but invisible (Default_Ignorable_Code_Point), so they drop out too.
 FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
+# Letters by category that are written as punctuation: the click letters (U+01C0 to U+01C3) and the saltillo.
+PUNCTUATION_LETTERS = frozenset("\u01c0\u01c1\u01c2\u01c3\ua78b\ua78c")
+
+
+def invisible(c):
+    """A character that shows nothing of its own: a combining or enclosing mark, a format character or a filler.
+    It may sit between an entry and its literal end separator without hiding the match."""
+    return c in FILLERS or unicodedata.category(c) in ("Mn", "Me", "Cf")
 
 
 def skeleton(folded):
@@ -242,11 +256,22 @@ class DenyMatcher:
         return False
 
     def _fits(self, e, text, folded, origin, start, end):
-        left, right = start - len(e.lead), end + len(e.tail)
-        if e.lead and (left < 0 or folded[left:start] != e.lead):
-            return False
-        if e.tail and folded[end:right] != e.tail:
-            return False
+        # The literal end separators ("_" in "zz_") must follow the skeleton, with only invisible characters
+        # (U+034F, U+200B, ...) allowed in between.
+        left = start
+        for c in reversed(e.lead):
+            while left > 0 and invisible(folded[left - 1]) and folded[left - 1] != c:
+                left -= 1
+            if left == 0 or folded[left - 1] != c:
+                return False
+            left -= 1
+        right = end
+        for c in e.tail:
+            while right < len(folded) and invisible(folded[right]) and folded[right] != c:
+                right += 1
+            if right >= len(folded) or folded[right] != c:
+                return False
+            right += 1
         if self.loose:
             return True
         if not e.open_left and e.edge_left and not self._clear_before(text, origin, left):
