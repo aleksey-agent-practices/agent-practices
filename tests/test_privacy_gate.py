@@ -1,6 +1,7 @@
 """Privacy gate: planted cases must fail, the clean tree must pass. Planted strings are built at run time,
 so this file itself never contains a real-looking token, email, address or private word."""
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -436,6 +437,416 @@ class PlantedCases(unittest.TestCase):
             r = gate(path, cwd=d, denylist_value=entry)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("1 binary scanned", r.stdout)
+
+    # Issue 17 (gaps left after the spelling PR). The inputs come from tests/data/ucd-16.0.0, Unicode's own data files
+    # (vendored, hash-pinned here and in the generator). The tests parse them with their own parser, not the
+    # generator's, and check them against oracles neither of them wrote: the running Python's unicodedata (every
+    # category, with the version differences pinned as exact sets from DerivedAge), str.isspace for White_Space, and
+    # hand lists for Default_Ignorable_Code_Point and Dash. Never g.is_sep, g.invisible, g.char_class or g.fold to
+    # choose an input.
+    UCD_DIR = os.path.join(ROOT, "tests", "data", "ucd-16.0.0")
+    UCD_SHA256 = {
+        "UnicodeData.txt": "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
+        "PropList.txt": "6eaeeb32406c38062c835bc07bf8515e317b651e653c150771f9e3f4cc359aea",
+        "DerivedCoreProperties.txt": "77da01cea41bc7d36c12384a0419cf1df94ccd917de2ce5e50422a3fa58c2594",
+        "DerivedAge.txt": "518e5bf2771f6e6386fc36d90d9ab3a25b782445861be88fd8fa9fce35d41618",
+    }
+    GENERAL_CATEGORIES = set("Lu Ll Lt Lm Lo Mn Mc Me Nd Nl No Pc Pd Ps Pe Pi Pf Po Sm Sc Sk So Zs Zl Zp "
+                             "Cc Cf Cs Co Cn".split())
+    # Letters by category that are written as punctuation, listed here (the generator has its own copy).
+    PUNCTUATION_LETTERS = [0x1C0, 0x1C1, 0x1C2, 0x1C3, 0xA78B, 0xA78C, 0xE2F, 0xEAF]
+    # One character per category the literal end may skip. Each is checked against the data below, and none is
+    # Default_Ignorable, so removing its category from the table is seen here and not hidden by that property.
+    INVISIBLE_SAMPLES = {"Mn": 0x301, "Mc": 0x903, "Me": 0x20DD, "Lm": 0x2B9, "Cc": 0x07, "Cf": 0x600,
+                         "Cn": 0x378, "Co": 0xE000, "Cs": 0xD800}
+    # Written by hand from the Unicode 16.0.0 property lists, not read from any file.
+    DEFAULT_IGNORABLE_RANGES = [(0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+                                (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+                                (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+                                (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+                                (0xE0000, 0xE0FFF)]
+    DASH = [0x002D, 0x058A, 0x05BE, 0x1400, 0x1806, 0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2053, 0x207B,
+            0x208B, 0x2212, 0x2E17, 0x2E1A, 0x2E3A, 0x2E3B, 0x2E40, 0x2E5D, 0x301C, 0x3030, 0x30A0, 0xFE31, 0xFE32,
+            0xFE58, 0xFE63, 0xFF0D, 0x10D6E, 0x10EAD]
+    # Between a Python's Unicode data and 16.0.0, the characters whose category changed (U+1171E AHOM CONSONANT
+    # SIGN MEDIAL RA, Mn to Mc in 16.0.0; 15.1.0 checked against its own UnicodeData.txt). The characters assigned
+    # after the Python's version are not listed: they are exactly those DerivedAge dates later.
+    UNICODE_CHANGES = {"15.0.0": {0x1171E: ("Mn", "Mc")}, "15.1.0": {0x1171E: ("Mn", "Mc")}, "16.0.0": {}}
+    NAME = "Zorbix" + " Quell"
+    _ucd_cache = None
+
+    @classmethod
+    def parse_ucd(cls, folder, check_hashes=True):
+        """(category of every code point, {property: set}, {code point: age}) from the four files, by the tests' own
+        parser. Nothing is skipped silently: any row that is not exactly the expected shape, an unknown category, a
+        row out of order, an unpaired First/Last row and a range that runs backwards all fail."""
+        raw = {}
+        for name, digest in cls.UCD_SHA256.items():
+            with open(os.path.join(folder, name), "rb") as f:
+                raw[name] = f.read()
+            if check_hashes and hashlib.sha256(raw[name]).hexdigest() != digest:
+                raise AssertionError("%s does not match its pinned SHA-256" % name)
+        rows = []
+        for n, line in enumerate(raw["UnicodeData.txt"].decode("utf-8").split("\n"), 1):
+            if line == "":
+                continue
+            m = re.fullmatch(r"([0-9A-F]{4,6});([^;]*);([A-Z][a-z])(;[^;]*){12}", line)
+            if not m or m.group(3) not in cls.GENERAL_CATEGORIES:
+                raise AssertionError("UnicodeData.txt:%d: malformed row" % n)
+            rows.append((int(m.group(1), 16), m.group(2), m.group(3)))
+        cats, i, prev = ["Cn"] * 0x110000, 0, -1
+        while i < len(rows):
+            cp, name, cat = rows[i]
+            if cp <= prev or cp > 0x10FFFF:
+                raise AssertionError("UnicodeData.txt: U+%04X out of order" % cp)
+            if name.endswith(", Last>"):
+                raise AssertionError("UnicodeData.txt: U+%04X ends a range it did not start" % cp)
+            if name.endswith(", First>"):
+                end = rows[i + 1] if i + 1 < len(rows) else None
+                if end is None or end[1] != name[:-len(", First>")] + ", Last>" or end[2] != cat or end[0] <= cp:
+                    raise AssertionError("UnicodeData.txt: U+%04X starts a range with no matching end" % cp)
+                cats[cp:end[0] + 1] = [cat] * (end[0] + 1 - cp)
+                prev, i = end[0], i + 2
+                continue
+            cats[cp], prev, i = cat, cp, i + 1
+        def prop_rows(name, value_re):
+            for n, line in enumerate(raw[name].decode("utf-8").split("\n"), 1):
+                if line.strip() == "":
+                    continue
+                m = re.fullmatch(r"([0-9A-F]{4,6})(?:\.\.([0-9A-F]{4,6}))? *; (%s)(?: *; \w+)? *(?:#.*)?" % value_re,
+                                 line)
+                if not m:
+                    raise AssertionError("%s:%d: malformed row" % (name, n))
+                a, b = int(m.group(1), 16), int(m.group(2) or m.group(1), 16)
+                if b < a or b > 0x10FFFF:
+                    raise AssertionError("%s:%d: a range that runs backwards" % (name, n))
+                yield a, b, m.group(3)
+        props = {"White_Space": set(), "Dash": set(), "Default_Ignorable_Code_Point": set()}
+        for name in ("PropList.txt", "DerivedCoreProperties.txt"):
+            for a, b, p in prop_rows(name, r"\w+"):
+                if p in props:
+                    props[p].update(range(a, b + 1))
+        ages = {}
+        for a, b, v in prop_rows("DerivedAge.txt", r"\d+\.\d+"):
+            for cp in range(a, b + 1):
+                if cp in ages:
+                    raise AssertionError("DerivedAge.txt: U+%04X dated twice" % cp)
+                ages[cp] = tuple(int(x) for x in v.split("."))
+        return cats, props, ages
+
+    @classmethod
+    def ucd_data(cls):
+        if cls._ucd_cache is None:
+            cls._ucd_cache = cls.parse_ucd(cls.UCD_DIR)
+        return cls._ucd_cache
+
+    @classmethod
+    def ucd(cls, prop):
+        return cls.ucd_data()[1][prop]
+
+    @classmethod
+    def cat(cls, cp):
+        return cls.ucd_data()[0][cp]
+
+    @staticmethod
+    def shows_a_letter(c):
+        # NFKC, casefolded (the standard library, not the gate's fold): a character that turns into a letter or
+        # digit is written as one (U+2460 is "1"), so inserting it may rightly break a name.
+        import unicodedata
+        return any(x.isalnum() and unicodedata.category(x) != "Lm"
+                   for x in unicodedata.normalize("NFKC", c).casefold())
+
+    def expected_class(self, cp, di):
+        # The tests' own statement of the rule, applied to the tests' own parse.
+        cat = self.cat(cp)
+        if cp in di:
+            return "invisible"
+        if cp in self.PUNCTUATION_LETTERS:
+            return "visible"
+        if cat == "Lm":
+            return "modifier"
+        if cat in ("Mn", "Mc", "Me", "Cc", "Cf", "Cn", "Co", "Cs"):
+            return "invisible"
+        return "keep" if cat[0] in "LN" else "visible"
+
+    def test_the_vendored_unicode_files_parse_strictly(self):
+        self.ucd_data()  # the real files: pinned hashes, and every row parses
+        def write(d, files):
+            for name in self.UCD_SHA256:
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(files.get(name, ""))
+        def ud(cp, name, cat):
+            return "%04X;%s;%s;0;L;;;;;N;;;;;\n" % (cp, name, cat)
+        good = ud(0x41, "A", "Lu") + ud(0x3400, "<X, First>", "Lo") + ud(0x4DBF, "<X, Last>", "Lo")
+        cases = {
+            "hash": None,
+            "malformed row": {"UnicodeData.txt": "0041;A;Lu\n"},
+            "unknown category": {"UnicodeData.txt": ud(0x41, "A", "Xx")},
+            "out of order": {"UnicodeData.txt": ud(0x42, "B", "Lu") + ud(0x41, "A", "Lu")},
+            "above U+10FFFF": {"UnicodeData.txt": ud(0x110000, "X", "Lo")},
+            "end without start": {"UnicodeData.txt": ud(0x4DBF, "<X, Last>", "Lo")},
+            "start without end": {"UnicodeData.txt": ud(0x3400, "<X, First>", "Lo") + ud(0x3500, "Y", "Lo")},
+            "category mismatch": {"UnicodeData.txt": ud(0x3400, "<X, First>", "Lo") + ud(0x4DBF, "<X, Last>", "Lu")},
+            "property row": {"UnicodeData.txt": good, "PropList.txt": "0020 ; White_Space ; ; x\n"},
+            "backwards range": {"UnicodeData.txt": good, "PropList.txt": "0041..0040 ; Dash # x\n"},
+            "age row": {"UnicodeData.txt": good, "DerivedAge.txt": "0041 ; new\n"},
+            "dated twice": {"UnicodeData.txt": good, "DerivedAge.txt": "0041 ; 1.1\n0041 ; 2.0\n"},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            write(d, {"UnicodeData.txt": good, "PropList.txt": "0020 ; White_Space # Zs SPACE\n",
+                      "DerivedCoreProperties.txt": "0915 ; InCB; Consonant # Lo KA\n",
+                      "DerivedAge.txt": "0041 ; 1.1 # x\n3400..4DBF ; 3.0 # x\n"})
+            cats, props, ages = self.parse_ucd(d, check_hashes=False)
+            self.assertEqual((cats[0x40], cats[0x41], cats[0x3400], cats[0x4DBF], cats[0x4DC0]),
+                             ("Cn", "Lu", "Lo", "Lo", "Cn"))
+            self.assertEqual((props["White_Space"], ages[0x4DBF]), ({0x20}, (3, 0)))
+            for name, files in cases.items():
+                with self.subTest(name):
+                    if files is not None:
+                        write(d, files)
+                    with self.assertRaises(AssertionError):
+                        self.parse_ucd(d, check_hashes=files is None)
+
+    def test_the_unicode_properties_match_oracles_the_generator_never_read(self):
+        """Membership, not size: Default_Ignorable_Code_Point and Dash against the hand lists above, White_Space
+        against str.isspace (which also counts U+001C to U+001F, bidi class B and S)."""
+        di = set()
+        for a, b in self.DEFAULT_IGNORABLE_RANGES:
+            di.update(range(a, b + 1))
+        self.assertEqual(self.ucd("Default_Ignorable_Code_Point"), di)
+        self.assertEqual(len(di), 4174)
+        self.assertEqual(self.ucd("Dash"), set(self.DASH))
+        self.assertEqual({cp for cp in range(0x110000) if chr(cp).isspace()},
+                         self.ucd("White_Space") | set(range(0x1C, 0x20)))
+
+    def test_the_unicode_data_matches_pythons_own(self):
+        """Every code point's category against the running Python's unicodedata, which neither the generator nor
+        this parser reads. What the Python cannot know is pinned as an exact set, not a count: the characters
+        DerivedAge dates after the Python's version must be exactly the ones the Python calls unassigned and the
+        data assigns. Their categories are checked by the class-table test below, against this parser."""
+        import unicodedata
+        version = unicodedata.unidata_version
+        self.assertIn(version, self.UNICODE_CHANGES, "a Python with other Unicode data: add its changes here")
+        changes = self.UNICODE_CHANGES[version]
+        python_age = tuple(int(x) for x in version.split(".")[:2])
+        ages = self.ucd_data()[2]
+        later = {cp for cp, age in ages.items() if age > python_age}
+        wrong, new = [], set()
+        for cp in range(0x110000):
+            ours, py = self.cat(cp), unicodedata.category(chr(cp))
+            if py == "Cn" and ours != "Cn":
+                new.add(cp)
+            elif (py, ours) != changes.get(cp, (ours, ours)):
+                wrong.append((hex(cp), py, ours))
+        self.assertEqual(wrong, [])
+        self.assertEqual(sorted(new - later)[:10], [])
+        self.assertEqual(sorted(later - new)[:10], [])
+        self.assertEqual(len(new), {"15.0.0": 627 + 5185, "15.1.0": 5185, "16.0.0": 0}[version])
+        # On any Python: the characters 15.1.0 and 16.0.0 added, by category, as Unicode counts them (written by
+        # hand), so a changed category among them is seen even where the Python cannot know them.
+        from collections import Counter
+        by_version = {v: dict(Counter(self.cat(cp) for cp, age in ages.items() if age == v)) for v in ((15, 1), (16, 0))}
+        self.assertEqual(by_version,
+                         {(15, 1): {"Lo": 622, "So": 5},
+                          (16, 0): {"Ll": 25, "Lm": 7, "Lo": 4243, "Lu": 27, "Mc": 15, "Mn": 36, "Nd": 80, "Pd": 1,
+                                    "Po": 12, "Sm": 2, "So": 737}})
+        self.assertEqual([cp for cp in range(0x110000) if self.cat(cp) != "Cn" and cp not in ages][:10], [])
+
+    def test_the_class_table_is_the_vendored_unicode_data(self):
+        """Every code point, by class, against the tests' own rule on the tests' own parse of Unicode's files. The
+        gate reads only its table (not the running Python's categories), so a local run and CI classify every
+        character the same way."""
+        g = self.load_gate()
+        self.assertEqual(g.CLASS_TABLE_VERSION, "16.0.0")
+        di = self.ucd("Default_Ignorable_Code_Point")
+        lookup = g.char_class.__wrapped__
+        wrong = [hex(cp) for cp in range(0x110000) if lookup(chr(cp)) != self.expected_class(cp, di)]
+        self.assertEqual(wrong[:10], [])
+        self.assertEqual(len(wrong), 0)
+        with open(GATE, encoding="utf-8") as f:
+            self.assertNotIn("unicodedata.category", f.read())
+
+    def test_the_known_separators_never_split_a_name(self):
+        # Every code point of the three properties, not samples of their ranges.
+        g = self.load_gate()
+        m = g.DenyMatcher([self.NAME])
+        cps = self.ucd("White_Space") | self.ucd("Dash") | self.ucd("Default_Ignorable_Code_Point")
+        missed = [hex(cp) for cp in sorted(cps)
+                  if not m.search("zorbix" + chr(cp) + "quell") or not m.search("a ZORBIX" + chr(cp) * 2 + "QUELL b")]
+        self.assertEqual(missed, [])
+
+    def test_no_astral_character_that_is_not_a_letter_or_digit_splits_a_name(self):
+        # Chosen by the category in Unicode's data: every code point above U+FFFF that is not a letter or digit (or is a
+        # modifier letter), unless it is written as a letter or digit. Unassigned ones: every 97th.
+        g = self.load_gate()
+        m = g.DenyMatcher([self.NAME])
+        missed, checked = [], 0
+        for cp in range(0x10000, 0x110000):
+            c, cat = chr(cp), self.cat(cp)
+            if cat == "Cn" and cp % 97:
+                continue
+            if (cat[0] in "LN" and cat != "Lm") or self.shows_a_letter(c):
+                continue
+            checked += 1
+            if not m.search("zorbix" + c + "quell"):
+                missed.append(hex(cp))
+        self.assertGreater(checked, 20000)
+        self.assertEqual(missed[:10], [])
+
+    def test_letters_used_as_punctuation_never_split_a_name(self):
+        g = self.load_gate()
+        m = g.DenyMatcher([self.NAME])
+        lm = [0x640, 0x2BC, 0x2BB, 0x2B9, 0x2C8, 0x2D0, 0x30FC, 0x3005]
+        self.assertEqual({self.cat(cp) for cp in lm}, {"Lm"})
+        for cp in lm + self.PUNCTUATION_LETTERS:
+            with self.subTest(cp=hex(cp)):
+                self.assertTrue(m.search("Zorbix" + chr(cp) + "Quell"))
+        self.assertTrue(m.search("Zorbix\u0640\u0640\u0640" + "Quell"))
+
+    def test_an_invisible_character_before_a_literal_end_does_not_hide_it(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["zz" + "_"])
+        lead = g.DenyMatcher(["_" + "vexorid"])
+        both = g.DenyMatcher(["zz" + "__"])
+        di = self.ucd("Default_Ignorable_Code_Point")
+        samples = dict(self.INVISIBLE_SAMPLES, DI_Cn=0xE0002, DI_Cf=0x200B, filler=0x3164)
+        for name, cp in samples.items():
+            c = chr(cp)
+            if name in self.INVISIBLE_SAMPLES:
+                self.assertEqual(self.cat(cp), name)
+                self.assertNotIn(cp, di, name)
+                self.assertFalse(self.shows_a_letter(c), name)
+            else:
+                self.assertIn(cp, di, name)
+            with self.subTest(cls=name):
+                self.assertTrue(m.search("id zz" + c + "_12345"))
+                self.assertTrue(m.search("zz" + c + c + "_"))  # at the end of the text
+                self.assertTrue(lead.search("_" + c + "vexor" + "id"))  # at the start of the text
+                self.assertTrue(lead.search("x_" + c + "vexor" + "id"))
+                self.assertTrue(both.search("zz" + c + "_" + c + "_ x"))
+                # the literal end is still required: a visible character, a letter or nothing never stands in for it
+                self.assertFalse(m.search("id zz" + c + "-12345"))
+                self.assertFalse(m.search("id zz" + c + "!_12345"))
+                self.assertFalse(m.search("id zz" + c + "q_12345"))
+                self.assertFalse(m.search("id zz" + c))
+                self.assertFalse(lead.search("x-" + c + "vexor" + "id"))
+                self.assertFalse(both.search("zz" + c + "_-_ x"))
+        for text in ("id zz-12345", "id zz 12345", "id zz.12345", "id zz\u00a0_12345", "id zz\u2010_12345",
+                     "id zz\u01c3_12345", "id zz\u01c312345"):  # a punctuation letter is visible, never skipped
+            with self.subTest(text=ascii(text)):
+                self.assertFalse(m.search(text))
+
+    def test_a_long_run_of_invisibles_before_a_literal_end_stays_fast(self):
+        import time
+        g = self.load_gate()
+        m = g.DenyMatcher(["zz" + "_"])
+        run = "\u200b" * 50000
+        t0 = time.monotonic()
+        self.assertTrue(m.search("id zz" + run + "_1"))
+        self.assertFalse(m.search("id zz" + run + "-1"))
+        self.assertFalse(m.search(("zz" + "\u200b" * 50) * 1000))
+        self.assertLess(time.monotonic() - t0, 10)
+
+    def test_neighbouring_letters_still_block_a_match(self):
+        g = self.load_gate()
+        m = g.DenyMatcher([self.NAME])
+        for text in ("zorbixa quell", "zorbix quella", "xzorbix quell"):
+            with self.subTest(text=text):
+                self.assertFalse(m.search(text))
+        self.assertTrue(m.search("zorbix q uell x"))  # inner separators never count
+
+    def test_entry_length_counts_modifier_letters_and_refusals_never_print_the_entry(self):
+        # All of Lm drops out of the skeleton (U+30FC, U+3005 included), but a modifier letter counts as a letter
+        # for the length, so real names are accepted. A refused entry is a setup error (exit 2) on every input
+        # path, and the entry itself never appears in stdout or stderr.
+        kana, kanji = "\u30e6\u30fc\u30b6\u30fc", "\u4f50\u3005\u6728"
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com",
+                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            clean = os.path.join(d, "a.md")
+            with open(clean, "w", encoding="utf-8") as f:
+                f.write("plain text\n")
+            git("add", "a.md")
+            git("commit", "-q", "-m", "add")
+            for entry in (kana, kanji, "abc", "zz" + "_", "x\u02b9y"):  # exactly 3 counts
+                with self.subTest(accepted=ascii(entry)):
+                    r = gate(clean, cwd=d, denylist_value=entry)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(os.path.join(d, "hit.md"), "w", encoding="utf-8") as f:
+                f.write("see " + kana + " and " + kanji + "\n")
+            for entry in (kana, kanji):
+                with self.subTest(matches=ascii(entry)):
+                    r = gate(os.path.join(d, "hit.md"), cwd=d, denylist_value=entry)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            # Under 3 counted characters, and 3 or more with no letter or digit ("---", three modifier letters).
+            for entry in ("ab", "a\u0301b", "\u30fc\u30fc", "a-b", "__", "---", "\u02b9\u02b9\u02b9", "_\u02b9_"):
+                for args in ([], [clean], ["--staged"], ["--commits", "HEAD~1..HEAD"]):  # [] is the tracked tree
+                    with self.subTest(refused=ascii(entry), args=(args or ["tree"])[0]):
+                        r = gate(*args, cwd=d, denylist_value=entry)
+                        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                        self.assertIn("too short", r.stderr)
+                        for stream in (r.stdout, r.stderr):
+                            self.assertNotIn(entry, stream)
+                # The same from the repo's .privacy-denylist file and from --denylist FILE, not the variable.
+                listed = os.path.join(d, ".privacy-denylist")
+                with open(listed, "w", encoding="utf-8") as f:
+                    f.write("# a comment\n" + entry + "\n")
+                try:
+                    for args in ([clean], ["--denylist", listed, clean]):
+                        with self.subTest(refused=ascii(entry), source=args[0]):
+                            r = gate(*args, cwd=d, denylist_value=None)
+                            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                            self.assertIn("too short", r.stderr)
+                            for stream in (r.stdout, r.stderr):
+                                self.assertNotIn(entry, stream)
+                finally:
+                    os.remove(listed)
+        g = self.load_gate()
+        m = g.DenyMatcher([kana])
+        self.assertTrue(m.search("x \u30e6\u30b6\u30fc y"))  # the inner mark dropped: more hits, never fewer
+        self.assertFalse(m.search("x \u30e6\u30b6 y"))  # a trailing one is a literal end, like the "_" of "zz_"
+        # A modifier letter is invisible, but as a literal end it is matched, never skipped: at the start and the end.
+        self.assertEqual(g.Entry("\u02b9abc").lead, "\u02b9")
+        lead = g.DenyMatcher(["\u02b9abc"])
+        self.assertTrue(lead.search("x \u02b9abc y"))
+        self.assertTrue(lead.search("x \u02b9\u200babc y"))
+        self.assertFalse(lead.search("x abc y"))
+        tail = g.DenyMatcher(["abc\u02b9"])
+        self.assertTrue(tail.search("x abc\u02b9 y"))
+        self.assertTrue(tail.search("x abc\u200b\u02b9 y"))
+        self.assertFalse(tail.search("x abc y"))
+        # Two different end characters: order matters, at the start and at the end, with an invisible between.
+        for entry, hits, misses in (("-_abc", ("x -_abc y", "x -\u200b_abc y"), ("x _-abc y",)),
+                                    ("abc_-", ("x abc_- y", "x abc_\u200b- y"), ("x abc-_ y",)),
+                                    ("_\u02b9abc", ("x _\u02b9abc y",), ("x \u02b9_abc y",)),
+                                    ("abc\u02b9_", ("x abc\u02b9_ y",), ("x abc_\u02b9 y",))):
+            m2 = g.DenyMatcher([entry])
+            for text in hits:
+                with self.subTest(entry=ascii(entry), hit=ascii(text)):
+                    self.assertTrue(m2.search(text))
+            for text in misses:
+                with self.subTest(entry=ascii(entry), miss=ascii(text)):
+                    self.assertFalse(m2.search(text))
+        # The floor is 3 counted characters, so an entry of 2 letters and a modifier letter is accepted and its
+        # skeleton is 2 letters: it matches the plain pair too (more hits, never fewer).
+        self.assertTrue(g.DenyMatcher(["a\u02b9b"]).search("x ab y"))
+
+    def test_rows_only_the_skeleton_can_catch(self):
+        # Hardening, not new coverage: PR 16 already caught these rows, through the literal matcher first. Each
+        # spelling here has a separator the literal matcher does not know, so only the skeleton can find it; the
+        # literal matcher is checked to miss each one.
+        g = self.load_gate()
+        cases = [("morg" + "dahl", "\u0323\u0302morg\u2010dahl"), ("morg" + "dahl", "morg\u00a0dahl\u0302\u0323 x"),
+                 ("Kili" + "mor", "K\u0130L\u0130\u200bMOR"), ("*" + "vexor", "myvex\u2212or"),
+                 ("vexor" + "*", "vex_orClient"), (self.NAME, "zorbix/quell")]
+        for entry, text in cases:
+            with self.subTest(entry=entry, text=ascii(text)):
+                self.assertIsNone(g.literal_regex([entry]).search(text))
+                self.assertTrue(g.DenyMatcher([entry]).search(text))
 
     def test_round_three_neighbours(self):
         g = self.load_gate()
