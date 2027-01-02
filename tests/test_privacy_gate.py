@@ -11,7 +11,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "scripts", "privacy-gate.py")
-WORD = "zq" + "plantedword"  # the test deny-list entry
+WORD = "zq" + "planted" + chr(0x77) + "ord"  # the test deny-list entry
 
 
 def gate(*args, denylist_value=WORD, cwd=None, ci=None):
@@ -114,6 +114,388 @@ class PlantedCases(unittest.TestCase):
                 f.write(WORD + "Client\n")
             self.assertEqual(gate(path, cwd=d).returncode, 0)
             self.assertEqual(gate(path, cwd=d, denylist_value=WORD + "*").returncode, 1)
+
+    def test_denylist_entry_catches_its_spaced_and_joined_spellings(self):
+        # A deny-list entry is a name, not a byte string: "Zq Planted" must also catch "ZqPlanted", "zq-planted"
+        # and "zq_planted", and a joined "ZqPlanted" must catch "Zq Planted" (1 Jan 2027: the joined spelling slipped).
+        spaced, joined = "Zq" + "x Planted" + "name", "Zq" + "xPlanted" + "name"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            for entry in (spaced, joined):
+                for text in ("Zq" + "xPlanted" + "name", "zq" + "x planted" + "name", "zq" + "x-planted" + "name",
+                             "zq" + "x_planted" + "name", "ZQ" + "X  PLANTED" + "NAME", "zq" + "x.planted" + "name"):
+                    with open(path, "w") as f:
+                        f.write("see " + text + " here\n")
+                    with self.subTest(entry=entry, text=text):
+                        self.assertEqual(gate(path, cwd=d, denylist_value=entry).returncode, 1)
+            with open(path, "w") as f:
+                f.write("a zq" + "xplantednamesuffix word and the separate words zq" + "x and planted" + "name\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value=spaced).returncode, 0)  # boundaries still hold
+
+    def test_denylist_entry_forms_all_normalise_to_one_name(self):
+        # Round 1 of the spacing PR: separators inside an entry, acronyms, all-lowercase joined entries, non-ASCII
+        # case steps and letter-digit steps all missed some spellings. One normalisation: separators inside the
+        # entry are dropped, and any spelling may put separators between any two of its characters.
+        cases = [
+            ("zor" + "bix-quell", ["Zor" + "bix Quell", "Zor" + "bixQuell", "zor" + "bix_quell", "zor" + "bix.quell"]),
+            ("XML" + "Quellz", ["XML" + " Quellz", "xml" + "-quellz", "XML" + "Quellz"]),
+            ("morg" + "dahlx", ["Morg" + " Dahlx", "MORG" + "-DAHLX", "morg" + "_dahlx", "Morg" + "Dahlx"]),
+            ("\u00c4rger" + "Quellx", ["\u00c4rger" + " Quellx", "\u00e4rger" + "-quellx"]),
+            ("Agent" + "7Corpx", ["Agent" + " 7 Corpx", "agent" + "-7-corpx"]),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            for entry, texts in cases:
+                for text in texts:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("see " + text + " here\n")
+                    with self.subTest(entry=entry, text=text):
+                        self.assertEqual(gate(path, cwd=d, denylist_value=entry).returncode, 1)
+            with open(path, "w") as f:
+                f.write("x" + "morgdahlx and morgdahlx" + "y and morg" + " then dahlx\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="morg" + "dahlx").returncode, 0)  # ends keep boundaries
+            with open(path, "w") as f:
+                f.write("an id like zz_12345 and zz12345\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="zz_").returncode, 1)  # a trailing "_" stays literal
+
+    def test_unicode_spellings_on_both_sides(self):
+        # Round 2 of the spacing PR: NBSP, zero-width and format characters, decomposed accents and "ß"/"SS"
+        # were spellings one side normalised and the other did not. Each form is tried as the entry and as the text.
+        base = "Caf\u00e9 Zorq" + "uelle Stra\u00dfe"  # a made-up three-word name with an accent and a sharp s
+        forms = {
+            "composed": base,
+            "decomposed": "Cafe\u0301 Zorq" + "uelle Stra\u00dfe",
+            "nbsp": base.replace(" ", "\u00a0"),
+            "zero-width": base.replace(" ", "\u200b"),
+            "soft-hyphen": base.replace(" ", "\u00ad"),
+            "word-joiner": base.replace(" ", "\u2060"),
+            "sharp-s-upper": "CAF\u00c9 ZORQ" + "UELLE STRASSE",
+            "joined": base.replace(" ", ""),
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            for ename, entry in forms.items():
+                for tname, text in forms.items():
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("see " + text + " here\n")
+                    with self.subTest(entry=ename, text=tname):
+                        self.assertEqual(gate(path, cwd=d, denylist_value=entry).returncode, 1)
+
+    def test_inner_separators_do_not_count_toward_the_length(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w") as f:
+                f.write("version v 10 x and ab\n")
+            for value in ("1.0", "a-b", "a\u00a0b", "x\u200by"):
+                with self.subTest(value=value):
+                    self.assertEqual(gate(path, cwd=d, denylist_value=value).returncode, 2)
+
+    def test_long_near_miss_lines_scan_in_linear_time(self):
+        # A near miss on every position, with every kind of separator: one 100k-character line.
+        entry = "a " * 6 + "b"
+        line = ("a\u00a0" * 6 + "a_") * (100_000 // 14)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(line + "\n")
+            t = __import__("time").monotonic()
+            r = gate(path, cwd=d, denylist_value=entry)
+            took = __import__("time").monotonic() - t
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertLess(took, 5.0)
+
+    def load_gate(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("privacy_gate_under_test", GATE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def main_rule(entry):
+        # The matcher main had before this PR, as the floor: the new one must flag everything it flagged.
+        open_left, open_right = entry.startswith("*"), entry.endswith("*")
+        core = entry.strip("*")
+        left = r"(?<![A-Za-z0-9])" if core[0].isalnum() and not open_left else ""
+        right = r"(?![A-Za-z0-9])" if core[-1].isalnum() and not open_right else ""
+        return re.compile(left + re.escape(core) + right, re.IGNORECASE)
+
+    def test_every_bmp_neighbour_flags_at_least_what_main_flagged(self):
+        # Round 3 of the spacing PR: boundaries were checked on the folded line, so a neighbour that folds to an
+        # ASCII letter (a superscript digit, "\u2122", "\u00df", a ligature, a full-width letter) hid a name main
+        # flagged. Every BMP code point is tried before and after each entry.
+        g = self.load_gate()
+        entries = ["morg" + "dahl", "Zorbix" + " Quell", "zz" + "_", "*" + "vexor", "Agent" + "7", "Caf\u00e9" + "x"]
+        for entry in entries:
+            new, old = g.DenyMatcher([entry]), self.main_rule(entry)
+            word = entry.strip("*")
+            missed = []
+            for cp in range(0x10000):
+                if 0xD800 <= cp <= 0xDFFF:
+                    continue
+                c = chr(cp)
+                for text in (c + word, word + c, "a " + c + word + " b"):
+                    if old.search(text) and not new.search(text):
+                        missed.append(hex(cp))
+            with self.subTest(entry=entry):
+                self.assertEqual(missed[:10], [])
+
+    def test_every_bmp_letter_in_the_entry_flags_at_least_what_main_flagged(self):
+        # Round 4 of the spacing PR: the per-code-point fold differed from the regex engine's IGNORECASE table for
+        # the dotless "\u0131" and the dotted "\u0130", so main flagged spellings this head missed. Here the entry's
+        # own letters vary: every BMP code point replaces each letter in turn, and whatever main flags must flag.
+        g = self.load_gate()
+        for entry in ["Kili" + "mor", "Zorbix" + " Quell", "*" + "vexor", "Agent" + "7", "Sorb" + "ix"]:
+            new, old = g.DenyMatcher([entry]), self.main_rule(entry)
+            word = entry.strip("*")
+            missed = []
+            for i in range(len(word)):
+                for cp in range(0x10000):
+                    if 0xD800 <= cp <= 0xDFFF:
+                        continue
+                    text = "a " + word[:i] + chr(cp) + word[i + 1:] + " b"
+                    if old.search(text) and not new.search(text):
+                        missed.append((i, hex(cp)))
+            with self.subTest(entry=entry):
+                self.assertEqual(missed[:10], [])
+
+    def test_the_reported_case_table_spellings_flag(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["Kili" + "mor"])
+        for text in ("K\u0131l\u0131" + "mor", "K\u0130L\u0130" + "MOR", "\u212aili" + "mor", "KILI" + "MOR"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+
+    def test_combining_marks_in_any_order(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["Nh\u1ec7" + "tam"])
+        for text in ("Nh\u1ec7" + "tam", "Nhe\u0323\u0302" + "tam", "Nhe\u0302\u0323" + "tam", "Nh\u1eb9\u0302" + "tam",
+                     "NH\u1ec6" + "TAM", "nh e\u0302\u0323 " + "tam"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(m.search(text))
+        for order in ("e\u0323\u0302", "e\u0302\u0323"):  # the same in the entry
+            with self.subTest(entry=ascii(order)):
+                self.assertTrue(g.DenyMatcher(["Nh" + order + "tam"]).search("nh\u1ec7" + "tam"))
+        # Since round 5 the skeleton keeps only letters and digits, so accents drop out: a name without its mark
+        # is flagged too. That over-flags, which fails closed.
+        self.assertTrue(m.search("Nhe\u0302" + "tam"))
+        self.assertTrue(m.search("Nhe" + "tam"))
+
+    def test_hangul_composed_and_decomposed(self):
+        import unicodedata
+        g = self.load_gate()
+        word = "\ud55c\uad6d" + "\uc5b4"
+        for entry, text in ((word, unicodedata.normalize("NFD", word)), (unicodedata.normalize("NFD", word), word),
+                            (word, "\ud55c \uad6d" + "\uc5b4")):
+            with self.subTest(entry=ascii(entry), text=ascii(text)):
+                self.assertTrue(g.DenyMatcher([entry]).search("x " + text + " y"))
+        self.assertFalse(g.DenyMatcher([word]).search("\ud55c\uad6d"))
+
+    def test_leading_literal_separator(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["_" + "vexorid"])
+        for text in ("x_vexor" + "id", "a _VEXOR" + "ID b", "_vex or" + "id"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+        for text in ("vexor" + "id", "a vexor" + "id b", "-vexor" + "id"):
+            with self.subTest(text=text):
+                self.assertFalse(m.search(text))
+
+    def test_a_match_inside_a_length_changing_fold(self):
+        # "\u00df" folds to "ss" and "\ufb01" to "fi": a match may start or end inside such an expansion, and the
+        # neighbour is then the expanding character itself (not ASCII, so it does not block).
+        g = self.load_gate()
+        self.assertTrue(g.DenyMatcher(["Stra" + "sse"]).search("die Stra\u00df" + "e hier"))
+        self.assertTrue(g.DenyMatcher(["sorb" + "ix"]).search("Kla\u00df" + "orbix"))  # starts inside the "ss"
+        self.assertTrue(g.DenyMatcher(["quel" + "fi"]).search("quel" + "\ufb01"))
+        self.assertTrue(g.DenyMatcher(["quel" + "f"]).search("quel" + "\ufb01"))  # ends inside the "fi"
+        self.assertFalse(g.DenyMatcher(["Stra" + "sse"]).search("Strasse" + "nbahn"))
+
+    def test_spellings_are_caught_in_commits_staged_files_and_binary_data(self):
+        entry = "Zorbix" + " Quell"
+        spelled = "zorbix\u00a0" + "QUELL"
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                     "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "clean")
+            git("commit", "-q", "--allow-empty", "-m", "mentions " + spelled)
+            r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            with open(os.path.join(d, "s.md"), "w", encoding="utf-8") as f:
+                f.write("see zor-bix_quell\n")
+            git("add", "s.md")
+            r = gate("--staged", cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("s.md:", r.stdout)
+            for name, data in (("a.bin", b"\x00\x01xzorbix" + b"quellx\x00"),
+                               ("b.bin", b"\x00\x00" + ("Zorbix Qu" + "ell").encode("utf-16-le"))):
+                path = os.path.join(d, name)
+                with open(path, "wb") as f:
+                    f.write(data)
+                with self.subTest(name=name):
+                    r = gate(path, cwd=d, denylist_value=entry)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("1 binary scanned", r.stdout)
+                os.remove(path)
+
+    def test_no_character_that_is_not_a_letter_or_digit_splits_a_name(self):
+        # Round 5: the skeleton dropped a fixed list of separators, and each review found the next class it left
+        # out (U+2010, U+2212, U+034F, "/", "\u00b7"). Now every BMP code point that is not a letter or digit after
+        # the fold (and the Hangul fillers) is tried between the two words of an entry, singly and doubled.
+        g = self.load_gate()
+        m = g.DenyMatcher(["Zorbix" + " Quell"])
+        missed = []
+        for cp in range(0x10000):
+            if 0xD800 <= cp <= 0xDFFF:
+                continue
+            c = chr(cp)
+            if not all(g.is_sep(f) for f in g.fold(c)[0]):
+                continue
+            for text in ("zorbix" + c + "quell", "a ZORBIX" + c + c + "QUELL b"):
+                if not m.search(text):
+                    missed.append(hex(cp))
+        self.assertEqual(missed[:10], [])
+        for c in ("\u2010", "\u2212", "\u034f", "/", "\u00b7", "\u3164", "\x07", "\u2800"):
+            with self.subTest(c=ascii(c)):
+                self.assertTrue(m.search("Zorbix" + c + "Quell"))
+
+    def test_the_stated_cost_text_joined_by_punctuation_is_flagged(self):
+        # The cost of the letters-and-digits skeleton, stated in the docstring: punctuation between the parts of a
+        # name no longer hides it. Ordinary prose is not flagged: this repository's own files pass with
+        # made-up entries (test_ordinary_text_is_not_flagged).
+        g = self.load_gate()
+        m = g.DenyMatcher(["foo" + "bar"])
+        for text in ("foo/" + "bar", "foo." + "bar()", '"foo" + "' + 'bar"', "f.o.o.b.a.r"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+
+    def test_ordinary_text_is_not_flagged(self):
+        # False positives: every tracked text file of this repository (docs, scripts, tests), scanned with three
+        # made-up entries, has no hit. This file is left out: it spells those entries on purpose.
+        g = self.load_gate()
+        m = g.DenyMatcher(["Zorbix" + " Quell", "Kili" + "mor", "Nh\u1ec7" + "tam"])
+        files = subprocess.run(["git", "-C", ROOT, "ls-files"], capture_output=True, text=True, check=True).stdout.split()
+        hits = []
+        for name in files:
+            if name == "tests/test_privacy_gate.py":
+                continue
+            try:
+                with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                    for number, line in enumerate(f, 1):
+                        if m.search(line):
+                            hits.append(f"{name}:{number}")
+            except (UnicodeDecodeError, IsADirectoryError, FileNotFoundError):
+                continue
+        self.assertGreater(len(files), 20)
+        self.assertEqual(hits, [])
+
+    def test_a_reordered_mark_run_at_a_match_boundary(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["morg" + "dahl"])
+        for text in ("\u0323\u0302morg" + "dahl", "morg" + "dahl\u0302\u0323 x", "x \u0302\u0323morg" + "dahl\u0323\u0302"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(m.search(text))
+        self.assertFalse(m.search("xmorg" + "dahl\u0323\u0302"))  # the ASCII "x" still blocks
+
+    def test_the_blocked_candidate_retry_on_the_skeleton_path(self):
+        # Spellings the literal matcher misses ("-" for the space), so only the skeleton's retry loop can find them.
+        g = self.load_gate()
+        m = g.DenyMatcher(["Zorbix" + " Quell"])
+        self.assertTrue(m.search("xzorbix-" + "quell then zorbix-" + "quell"))
+        self.assertTrue(m.search("zorbix-" + "quellx zorbix-" + "quellxx zorbix-" + "quell"))
+        self.assertFalse(m.search("xzorbix-" + "quell then zorbix-" + "quellx"))
+
+    def test_literal_only_hits_in_commits_staged_files_and_binary_data(self):
+        # The dotless and dotted i are caught by main's literal matcher (IGNORECASE), not the skeleton; check
+        # that path end to end too.
+        entry = "Kili" + "mor"
+        spelled = "K\u0131l\u0131" + "mor"
+        with tempfile.TemporaryDirectory() as d:
+            ident = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+                     "GIT_AUTHOR_EMAIL": "noreply" + "@" + "example.com", "GIT_COMMITTER_EMAIL": "noreply" + "@" + "example.com"}
+
+            def git(*a):
+                subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, env=ident)
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "clean")
+            git("commit", "-q", "--allow-empty", "-m", "mentions " + spelled)
+            r = gate("--commits", "HEAD~1..HEAD", os.path.join(d, ".git", "HEAD"), cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            with open(os.path.join(d, "s.md"), "w", encoding="utf-8") as f:
+                f.write("see K\u0130L\u0130" + "MOR\n")
+            git("add", "s.md")
+            r = gate("--staged", cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            path = os.path.join(d, "a.bin")
+            with open(path, "wb") as f:
+                f.write(b"\x00\x01" + spelled.encode("utf-8") + b"\x00")
+            r = gate(path, cwd=d, denylist_value=entry)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("1 binary scanned", r.stdout)
+
+    def test_round_three_neighbours(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["morg" + "dahl"])
+        for text in ("Morg" + "dahl\u00b9 wrote", "see morg" + "dahl\u00b2", "morg" + "dahl\u2122", "morg" + "dahl\u00df",
+                     "\ufb01morg" + "dahl", "\u2461morg" + "dahl", "\u339amorg" + "dahl", "\uff2d\uff2f\uff32\uff27morg" + "dahl",
+                     "morg" + "dahl\u0301 x", "morg" + "dahl\u2026 x"):
+            with self.subTest(text=text):
+                self.assertTrue(m.search(text))
+        for text in ("xmorg" + "dahl", "morg" + "dahly", "9morg" + "dahl"):  # an ASCII neighbour still blocks
+            with self.subTest(text=text):
+                self.assertFalse(m.search(text))
+
+    def test_a_blocked_first_candidate_does_not_hide_a_later_one(self):
+        g = self.load_gate()
+        m = g.DenyMatcher(["morg" + "dahl"])
+        self.assertTrue(m.search("xmorg" + "dahl then morg" + "dahl"))
+        self.assertTrue(m.search("morg" + "dahlx morg" + "dahlxx morg" + "dahl"))
+        self.assertFalse(m.search("xmorg" + "dahl then morg" + "dahlx"))
+
+    def test_prefix_entry_needs_its_literal_separator(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w") as f:
+                f.write("an id like zz12345 and zz 12345\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="zz" + "_").returncode, 0)
+            with open(path, "w") as f:
+                f.write("an id like zz_12345\n")
+            self.assertEqual(gate(path, cwd=d, denylist_value="zz" + "_").returncode, 1)
+
+    def test_a_finding_names_its_file_and_line_and_never_the_entry(self):
+        entry = "Zorbix" + " Quell"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "notes.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("clean\nclean\nsee zorbix\u00a0quell here\n")
+            r = gate(path, cwd=d, denylist_value=entry)
+            out = r.stdout + r.stderr
+            self.assertEqual(r.returncode, 1, out)
+            self.assertIn("notes.md:3: denylist", out)
+            for word in ("zorbix", "quell"):
+                self.assertNotIn(word, out.lower())
+
+    def test_a_too_short_denylist_entry_is_a_setup_error(self):
+        # 1 Jan 2027: a deny-list secret that held only "-" matched every hyphen and gave 1,520 findings on main.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.md")
+            with open(path, "w") as f:
+                f.write("clean-text\n")
+            for value in ("-", "ab", "*x*", "---", WORD + "\n-", "Q" + "j", "*" + "Vq" + "*", "W" + " k", WORD + "\n" + "Zy"):
+                with self.subTest(value=value):
+                    r = gate(path, cwd=d, denylist_value=value)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("too short", r.stdout + r.stderr)
+                    for entry in value.split("\n"):  # never printed: neither the short entry nor the others
+                        core = entry.strip("* ")
+                        if len(core) >= 2 and core.isalpha():
+                            self.assertNotIn(core, r.stdout + r.stderr)
+                            self.assertNotIn(core.lower(), (r.stdout + r.stderr).lower())
+            self.assertEqual(gate(path, cwd=d, denylist_value="abc").returncode, 0)
 
     def test_method_calls_are_not_hosts(self):
         with tempfile.TemporaryDirectory() as d:
