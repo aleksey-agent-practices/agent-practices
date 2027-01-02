@@ -1,0 +1,12 @@
+name: probe-env
+# Steward probe for the privacy-gate-target startup_failure: echo only, never checks out or runs PR code. Delete after the probe.
+on:
+  pull_request_target:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: privacy-gate
+    steps:
+      - run: echo probe-env started

@@ -1,0 +1,14 @@
+name: probe-conc
+# Steward probe for the privacy-gate-target startup_failure: echo only, never checks out or runs PR code. Delete after the probe.
+on:
+  pull_request_target:
+permissions:
+  contents: read
+concurrency:
+  group: probe-conc-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo probe-conc started
